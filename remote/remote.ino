@@ -15,9 +15,23 @@
 #include <M5Unified.h>
 #include <esp_now.h>
 #include <WiFi.h>
+#include <Preferences.h>
+// FastLED version note: on the ESP8266 fixture (fixture.ino), FastLED
+// 3.10.4 caused a silent hang inside FastLED.addLeds<...>() — no
+// exception/stack trace, just a bare "wdt reset" with nothing printed
+// past it. 3.9.20 and 3.10.3 are both confirmed working there. Not
+// independently confirmed on this board (ESP32), but since this sketch
+// pulls in the same library, keep it pinned to 3.10.3 or 3.9.20 here too
+// unless 3.10.4+ is specifically re-tested and confirmed fine on ESP32.
+#include <FastLED.h>
+
+// M5Go Bottom2 — 10 SK6812 LEDs; Core2 bus right-pin-8 = GPIO 25, CoreS3 = GPIO 5
+#define M5GO_LED_PIN 5
+#define M5GO_LED_NUM 10
+static CRGB m5goLeds[M5GO_LED_NUM];
+
 // Maximum number of discoverable lights (runtime count stored in numLights)
 #define MAX_LIGHTS 8
-
 
 // Broadcast MAC for ESP-NOW discovery
 static const uint8_t BROADCAST_MAC[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
@@ -25,7 +39,7 @@ static const uint8_t BROADCAST_MAC[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 uint8_t lightMacAddresses[MAX_LIGHTS][6];  // Filled at runtime during discovery
 
 // Display settings
-#define DISPLAY_TIMEOUT 20000   // 20 seconds before display dims
+#define DISPLAY_TIMEOUT 30000   // 20 seconds before display dims
 #define POWER_OFF_TIMEOUT 60000  // 1 minute before auto power off (when not charging)
 
 // Light color bar at top
@@ -35,16 +49,18 @@ uint8_t lightMacAddresses[MAX_LIGHTS][6];  // Filled at runtime during discovery
 #define LIGHT_BAR_GAP 3  // Gap between light bar and content below
 
 // Page system - new flow
-#define NUM_PAGES 8
+#define NUM_PAGES 10
 #define PAGE_LOADING        0
 #define PAGE_LIGHT_SELECT   1
 #define PAGE_LIGHT_MAIN     2
-#define PAGE_PRESETS        3   // Settings group: first sub-page
-#define PAGE_HSV            4
+#define PAGE_PRESETS        3   // Standalone page, reached from Light Main
+#define PAGE_HSV            4   // Settings group: first sub-page
 #define PAGE_COLOR_SELECTOR 5
 #define PAGE_SETTINGS       6
 #define PAGE_MODE           7
-#define IS_SETTINGS_PAGE(p) ((p) >= PAGE_PRESETS && (p) <= PAGE_MODE)
+#define PAGE_RANDOM         8
+#define PAGE_SETUP          9   // System options page
+#define IS_SETTINGS_PAGE(p) ((p) >= PAGE_HSV && (p) <= PAGE_RANDOM)
 
 // Auto-return timeout
 #define AUTO_RETURN_TIMEOUT 5000  // 3 seconds
@@ -65,14 +81,7 @@ uint8_t lightMacAddresses[MAX_LIGHTS][6];  // Filled at runtime during discovery
 #define WHEEL_Y (LIGHT_BAR_HEIGHT + LIGHT_BAR_GAP)  // Below light bar + gap (28px)
 #define WHEEL_WIDTH 320         // Full screen width
 
-// Settings sub-pages bottom nav bar
-#define SNAV_H       36
-#define SNAV_Y       (240 - SNAV_H)              // 204 px from top
-#define SNAV_BTN_W   60
-#define SNAV_TITLE_X SNAV_BTN_W
-#define SNAV_TITLE_W (320 - SNAV_BTN_W * 2)
-#define SNAV_COL_ACT 0x630C    // dark grey (~#606060)
-
+#define SNAV_Y       196                          // Bottom of content area (px from top)
 #define WHEEL_HEIGHT (SNAV_Y - WHEEL_Y)          // 204 - 28 = 176 px
 
 // Battery indicator settings (top right corner with padding)
@@ -85,11 +94,12 @@ uint8_t lightMacAddresses[MAX_LIGHTS][6];  // Filled at runtime during discovery
 #define BUTTON_HEIGHT 60
 #define BUTTON_SPACING 10
 
-// UI font and size //https://m5stack.lang-ship.com/howto/m5gfx/font/#google_vignette 
-#define UI_FONT      Font2 //FreeSans9pt7b
+// UI fonts — Font2 (normal) and Font4 (large)
+#define UI_FONT       Font2
+#define UI_FONT_LARGE Font4
 
 // Accelerometer wake threshold
-#define ACCEL_THRESHOLD 0.1  // g-force threshold for wake (very sensitive)
+#define ACCEL_THRESHOLD 0.2  // g-force threshold for wake (very sensitive)
 
 // ---------- GLOBAL VARIABLES ----------
 // Current page
@@ -106,6 +116,7 @@ bool lightOn[MAX_LIGHTS];
 int  lightMode[MAX_LIGHTS];
 uint8_t lightSpeed[MAX_LIGHTS];
 uint8_t lightFadeout[MAX_LIGHTS];
+uint8_t lightFx[MAX_LIGHTS];
 int  lightMaxMode[MAX_LIGHTS];    // Highest valid mode number for each fixture
 char lightNames[MAX_LIGHTS][16];  // Light names (max 15 chars + null terminator)
 
@@ -115,8 +126,9 @@ uint8_t currentSat = 200;
 uint8_t currentVal = 200;
 bool currentOn = true;       // Current light ON/OFF state
 int currentMode = 0;         // Current light mode (0=solid, 1=confetti)
-uint8_t currentSpeed = 128;  // Current animation speed (0-255, default medium)
-uint8_t currentFadeout = 10; // Current fadeout rate (0-255, default 10)
+uint8_t currentSpeed = 128;
+uint8_t currentFadeout = 10;
+uint8_t currentFx = 128;
 
 // Preset definitions — loaded from each lamp via ESP-NOW
 #define MAX_PRESETS 8
@@ -125,9 +137,10 @@ struct LampPreset {
   char    name[12];
   uint8_t h, s, v;
   bool    power;
-  uint8_t mode;     // uint8_t — max mode value is 9
+  uint8_t mode;
   uint8_t speed;
   uint8_t fadeout;
+  uint8_t fx;
 };
 
 typedef struct {
@@ -150,8 +163,36 @@ bool touchLocked = false;
 bool colorWheelActive = false;
 bool sliderWasUsed = false;  // Track if slider was dragged on settings page
 
+// Dice face (1-6) shown on the Mode page's RANDOM button
+uint8_t diceFace = 1;
+
 // Auto-return toggle
-bool autoReturnEnabled = true;  // When false, pages stay open until manually navigated away
+bool autoReturnEnabled = true;
+
+// System settings (setup page) — persisted via Preferences
+Preferences prefs;
+bool    beepEnabled  = true;
+uint8_t uiFontSize   = 1;   // 1 = Font2 (normal), 2 = Font4 (large)
+
+inline const lgfx::IFont* uiFont() {
+  return (uiFontSize > 1) ? &fonts::UI_FONT_LARGE : &fonts::UI_FONT;
+}
+
+void saveSetupPrefs() {
+  prefs.begin("setup", false);
+  prefs.putBool("beep",       beepEnabled);
+  prefs.putBool("autoReturn", autoReturnEnabled);
+  prefs.putUChar("fontSize",  uiFontSize);
+  prefs.end();
+}
+
+void loadSetupPrefs() {
+  prefs.begin("setup", true);
+  beepEnabled       = prefs.getBool("beep",       true);
+  autoReturnEnabled = prefs.getBool("autoReturn",  true);
+  uiFontSize        = prefs.getUChar("fontSize",   1);
+  prefs.end();
+}
 
 // USB/charging state tracking for event detection
 bool lastChargingState = false;
@@ -159,7 +200,7 @@ bool lastChargingState = false;
 // Page navigation history for auto-return
 uint8_t previousPage = PAGE_LIGHT_SELECT;
 uint8_t lastSettingsPage = PAGE_SETTINGS;  // Last visited settings sub-page
-const char* settingsPageNames[] = { "Presets", "HSV", "Color", "Settings", "Mode" };
+const char* settingsPageNames[] = { "HSV", "Color", "Settings", "Mode", "Random" };
 bool ignoreFirstTouch = false;  // Ignore first touch after page navigation
 
 // Single debounce variable and time for ALL buttons, sliders, interactions
@@ -175,8 +216,27 @@ M5Canvas wheelBg(&M5.Display);
 float cwX = 0.5f, cwY = 0.25f;  // Normalised cursor position on color wheel
 bool  wheelReady = false;        // True once wheelBg has been rendered
 
+// Extra vertical px gained by not having a bottom nav bar
+#define NAV_EXTRA 20
+
+// Color wheel canvas height
+int wheelHeight = WHEEL_HEIGHT + NAV_EXTRA;
+
+// LIGHT_PROTOCOL_MAGIC identifies a packet as belonging to this
+// remote/fixture pair specifically — checked first, before anything else
+// in a received packet is trusted (see OnDataRecvFromLight() below).
+// ESP-NOW has no built-in isolation between unrelated projects sharing a
+// channel; an unrelated device's broadcast would need to coincidentally
+// match this exact 4-byte value to be accepted at all, which is
+// astronomically unlikely. Must match the identical #define in
+// fixture.ino exactly — it's duplicated rather than shared via a header
+// because these two sketches don't share one. Change this (in both files,
+// together) only if it's ever suspected of colliding with something else.
+#define LIGHT_PROTOCOL_MAGIC 0x4C495431
+
 // ESP-NOW message structure (matches Light device)
 typedef struct struct_message {
+  uint32_t magic;  // LIGHT_PROTOCOL_MAGIC — see above
   uint8_t h;
   uint8_t s;
   uint8_t v;
@@ -184,6 +244,7 @@ typedef struct struct_message {
   int mode;
   uint8_t speed;        // Animation speed (0-255)
   uint8_t fadeout;      // Fadeout rate (0-255)
+  uint8_t fx;           // Effect parameter (0-255)
   bool requestState;      // If true: light should reply with its state, not apply changes
   bool isDiscovery;       // If true: discovery broadcast — light should reply with its name
   char deviceName[16];    // Device name (sent in discovery reply)
@@ -219,9 +280,13 @@ esp_now_peer_info_t peerInfo;
 // State-read tracking (set by receive callback during requestLightStates)
 bool lightStateReceived[MAX_LIGHTS];
 
+// M5Go Bottom2 MPU6886 — true when detected on I2C bus at 0x68
+bool hasBottomIMU = false;
+
 // ---------- FUNCTION DECLARATIONS ----------
 void setupESPNow();
 void requestLightStates();
+void rescanDevices();
 void requestLampPresets(int lightIdx);
 void requestLampModeNames(int lightIdx);
 void sendColorData();
@@ -230,23 +295,27 @@ void drawColorWheelCanvas();
 void syncCwFromColor();
 void drawUI();
 void drawPresetsPage();
-void drawSettingsNav();
-void handleSettingsNavTap(int tx, int ty);
+void drawPageTitle();
 void drawLightBar();
 void drawBatteryIndicator();
 void drawLightSelectPage();
+void drawSetupPage();
 void drawLightMainPage();
 void drawColorSelectorPage();
 void drawSettingsPage();
 void drawHSVPage();
 void drawModePage();
+void drawRandomPage();
 void drawVerticalSlider(int x, int centerY, int width, int height, int value, int minVal, int maxVal);
 void drawSliderLabel(int x, int centerY, int width, int height, const char* label);
 void drawModeButtons(int x, int centerY, int width, int height, int value);
+void drawDiceFace(int x, int y, int size, int face);
+void rollRandomColor();
 void handleTouch();
 void switchToLight(uint8_t lightIndex);
 void navigateToPage(uint8_t page, bool playSound = false);
 void checkAutoReturn();
+void handleHardwareButtons();
 void checkSleep();
 void showLoadingScreen();
 void showShutdownAnimation();
@@ -254,6 +323,7 @@ void setupAccelerometer();
 bool checkAccelerometer();
 void HSVtoRGB(uint8_t h, uint8_t s, uint8_t v, uint8_t &r, uint8_t &g, uint8_t &b);
 void playClick();
+void updateM5GoLEDs();
 
 // ---------- BOARD DETECTION ----------
 // Detected once in setup(); used to branch hardware-specific code.
@@ -302,15 +372,28 @@ void setup() {
   auto cfg = M5.config();
   M5.begin(cfg);
 
+  loadSetupPrefs();
+
   M5.Display.setRotation(1);
   M5.Display.setBrightness(128);
+
+  // Reserve a thin strip at the bottom of the touch panel for the emulated
+  // A/B/C hardware buttons (Core2/CoreS3/SE have no physical A/B/C buttons).
+  M5.setTouchButtonHeight(5);
 
   // Detect board type (must be after M5.begin)
   isCore2 = (M5.getBoard() == m5::board_t::board_M5StackCore2);
 
+  // M5Go Bottom2 LED bar — FastLED RMT backend on ESP32-S3
+  FastLED.addLeds<WS2812B, M5GO_LED_PIN, GRB>(m5goLeds, M5GO_LED_NUM);
+  FastLED.setBrightness(64);
+  fill_solid(m5goLeds, M5GO_LED_NUM, CRGB::Black);
+  FastLED.show();
+
   Serial.begin(115200);
   delay(100);
   Serial.printf("RGB Remote Starting... Board: %s\n", isCore2 ? "Core2" : "CoreS3/SE");
+  Serial.printf("M5Go LED bar init: pin=%d leds=%d\n", M5GO_LED_PIN, M5GO_LED_NUM);
 
   Serial.printf("[BATT] Level: %d%%  Charging: %s\n",
                 M5.Power.getBatteryLevel(),
@@ -329,6 +412,7 @@ void setup() {
     lightMode[i] = 0;
     lightSpeed[i] = 128;
     lightFadeout[i] = 10;
+    lightFx[i] = 128;
     lightMaxMode[i] = 8;
     lightNames[i][0] = '\0';
     lightStateReceived[i] = false;
@@ -346,6 +430,7 @@ void setup() {
   // arrive while the animation plays — no extra waiting screen needed.
   numLights = 0;
   struct_message disc = {};
+  disc.magic = LIGHT_PROTOCOL_MAGIC;
   disc.isDiscovery = true;
   esp_now_send(BROADCAST_MAC, (uint8_t*)&disc, sizeof(disc));
   unsigned long discoveryDeadline = millis() + 500;
@@ -365,9 +450,9 @@ void setup() {
     for (int i = 0; i < numLights; i++) requestLampModeNames(i);
   }
 
-  // Create color wheel sprites (320 × WHEEL_HEIGHT = 320 × 176 px)
-  canvas.createSprite(320, WHEEL_HEIGHT);
-  wheelBg.createSprite(320, WHEEL_HEIGHT);
+  // Create color wheel sprites (320 × wheelHeight)
+  canvas.createSprite(320, wheelHeight);
+  wheelBg.createSprite(320, wheelHeight);
 
   // Draw initial UI (Light Select page)
   currentPage = PAGE_LIGHT_SELECT;
@@ -376,8 +461,11 @@ void setup() {
   // Send initial color
   // sendColorData(); // Commented out - don't send on startup
   
+  FastLED.setBrightness(64);  // restore after startup fade-in
+  updateM5GoLEDs();
+
   lastTouchTime = millis();
-  
+
   // Initialize charging state tracking
   lastChargingState = M5.Power.isCharging();
   
@@ -415,12 +503,19 @@ void loop() {
   if (currentChargingState != lastChargingState) {
     lastChargingState = currentChargingState;
     Serial.println(currentChargingState ? "USB connected/Charging" : "USB disconnected/On battery");
-    if (IS_SETTINGS_PAGE(currentPage)) drawSettingsNav();
     drawBatteryIndicator();
   }
   
+  // Handle A/B/C hardware buttons (emulated via touch zones)
+  handleHardwareButtons();
+
   // Check for auto-return to previous page
   checkAutoReturn();
+
+  // Animate B hint line shrinking toward AUTO_RETURN_TIMEOUT
+  { static unsigned long lastBHintMs = 0;
+    unsigned long _now = millis();
+    if (_now - lastBHintMs >= 50) { lastBHintMs = _now; updateBHintLine(); } }
   
   bool isTouching = (M5.Touch.getCount() > 0);
   
@@ -472,6 +567,8 @@ void loop() {
                   M5.Power.isCharging() ? "yes" : "no",
                   displayOn ? "on" : "off",
                   (millis() - lastTouchTime) / 1000);
+    // Refresh battery indicator so the percentage updates while charging
+    if (displayOn && currentPage != PAGE_LOADING) drawBatteryIndicator();
   }
 
   delay(50);
@@ -523,6 +620,12 @@ void OnDataRecvFromLight(const esp_now_recv_info_t *recv_info, const uint8_t *da
   if (len < (int)sizeof(struct_message)) return;
   struct_message *msg = (struct_message*)data;
 
+  // Belt-and-suspenders alongside the length check above: reject anything
+  // that isn't actually from this remote/fixture protocol, even if it
+  // happened to be the right size by coincidence. See LIGHT_PROTOCOL_MAGIC
+  // above.
+  if (msg->magic != LIGHT_PROTOCOL_MAGIC) return;
+
   // ── Discovery reply: light announces itself with its name ──────────────
   if (msg->isDiscovery && !msg->requestState) {
     if (numLights >= MAX_LIGHTS) return;
@@ -565,9 +668,10 @@ void OnDataRecvFromLight(const esp_now_recv_info_t *recv_info, const uint8_t *da
       lightMode[i]    = msg->mode;
       lightSpeed[i]   = msg->speed;
       lightFadeout[i] = msg->fadeout;
+      lightFx[i]      = msg->fx;
       lightStateReceived[i] = true;
-      Serial.printf("State received from Light %d (%s): H=%d S=%d V=%d ON=%d Mode=%d Speed=%d Fade=%d\n",
-                    i + 1, lightNames[i], msg->h, msg->s, msg->v, msg->power, msg->mode, msg->speed, msg->fadeout);
+      Serial.printf("State received from Light %d (%s): H=%d S=%d V=%d ON=%d Mode=%d Speed=%d Fade=%d Fx=%d\n",
+                    i + 1, lightNames[i], msg->h, msg->s, msg->v, msg->power, msg->mode, msg->speed, msg->fadeout, msg->fx);
       break;
     }
   }
@@ -597,6 +701,39 @@ void setupESPNow() {
 }
 
 
+// ---------- RESCAN DEVICES ----------
+// Re-sends the discovery broadcast and waits briefly for replies. Used when
+// the Light Select page shows "NO DEVICES FOUND" and the user taps the screen.
+void rescanDevices() {
+  Serial.println("Rescanning for devices...");
+
+  M5.Display.fillScreen(TFT_BLACK);
+  M5.Display.setFont(uiFont());
+  M5.Display.setTextSize(1);
+  M5.Display.setTextDatum(middle_center);
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  M5.Display.drawString("SCANNING...", 160, 110);
+
+  int prevNumLights = numLights;
+
+  struct_message disc = {};
+  disc.magic = LIGHT_PROTOCOL_MAGIC;
+  disc.isDiscovery = true;
+  esp_now_send(BROADCAST_MAC, (uint8_t*)&disc, sizeof(disc));
+
+  unsigned long deadline = millis() + 500;
+  while (millis() < deadline) delay(20);
+
+  Serial.printf("Rescan complete: %d device(s) found\n", numLights);
+
+  if (numLights > prevNumLights) {
+    requestLightStates();
+    for (int i = prevNumLights; i < numLights; i++) requestLampModeNames(i);
+  }
+
+  drawUI();
+}
+
 // ---------- REQUEST LIGHT STATES ----------
 // Sends a state-request ping to each discovered light and waits up to 2s for responses.
 void requestLightStates() {
@@ -608,6 +745,7 @@ void requestLightStates() {
 
   // Send request to each light (lights ignore h/s/v/etc when requestState=true)
   struct_message req = {};
+  req.magic = LIGHT_PROTOCOL_MAGIC;
   req.requestState = true;
   for (int i = 0; i < numLights; i++) {
     esp_err_t result = esp_now_send(lightMacAddresses[i], (uint8_t*)&req, sizeof(req));
@@ -644,6 +782,7 @@ void requestLightStates() {
     currentMode    = lightMode[currentLight];
     currentSpeed   = lightSpeed[currentLight];
     currentFadeout = lightFadeout[currentLight];
+    currentFx      = lightFx[currentLight];
   }
 }
 
@@ -654,6 +793,7 @@ void requestLampPresets(int idx) {
   Serial.printf("Requesting presets from Light %d (%s)...\n", idx + 1, lightNames[idx]);
 
   struct_message req = {};
+  req.magic = LIGHT_PROTOCOL_MAGIC;
   req.requestPresets = true;
   esp_err_t result = esp_now_send(lightMacAddresses[idx], (uint8_t*)&req, sizeof(req));
   if (result != ESP_OK) {
@@ -680,6 +820,7 @@ void requestLampModeNames(int idx) {
   lightModeNamesLoaded[idx]   = false;
 
   struct_message req = {};
+  req.magic = LIGHT_PROTOCOL_MAGIC;
   req.requestModeNames = true;
   esp_err_t result = esp_now_send(lightMacAddresses[idx], (uint8_t*)&req, sizeof(req));
   if (result != ESP_OK) {
@@ -709,7 +850,9 @@ void sendColorData() {
   lightMode[currentLight]    = currentMode;
   lightSpeed[currentLight]   = currentSpeed;
   lightFadeout[currentLight] = currentFadeout;
-  
+  lightFx[currentLight]      = currentFx;
+
+  outgoingData.magic        = LIGHT_PROTOCOL_MAGIC;
   outgoingData.h            = currentHue;
   outgoingData.s            = currentSat;
   outgoingData.v            = currentVal;
@@ -717,17 +860,22 @@ void sendColorData() {
   outgoingData.mode         = currentMode;
   outgoingData.speed        = currentSpeed;
   outgoingData.fadeout      = currentFadeout;
-  outgoingData.requestState = false;  // never request state on a color send
-  outgoingData.isDiscovery  = false;  // never a discovery packet
+  outgoingData.fx           = currentFx;
+  outgoingData.requestState    = false;
+  outgoingData.isDiscovery     = false;
+  outgoingData.requestPresets  = false;
+  outgoingData.requestModeNames = false;
   
   // Send to currently selected light
   esp_err_t result = esp_now_send(lightMacAddresses[currentLight], (uint8_t *) &outgoingData, sizeof(outgoingData));
   
   if (result == ESP_OK) {
-    Serial.printf("Sent to Light %d: H=%d S=%d V=%d Power=%d Mode=%d Speed=%d Fade=%d\n", currentLight + 1, currentHue, currentSat, currentVal, currentOn, currentMode, currentSpeed, currentFadeout);
+    Serial.printf("Sent to Light %d: H=%d S=%d V=%d Power=%d Mode=%d Speed=%d Fade=%d Fx=%d\n", currentLight + 1, currentHue, currentSat, currentVal, currentOn, currentMode, currentSpeed, currentFadeout, currentFx);
   } else {
     Serial.printf("Error sending to Light %d\n", currentLight + 1);
   }
+
+  updateM5GoLEDs();
 }
 
 // ---------- DRAW UI ----------
@@ -735,21 +883,20 @@ void sendColorData() {
 void drawPresetsPage() {
   // Load presets from lamp if not yet fetched
   if (!lightPresetsLoaded[currentLight]) {
-    M5.Display.setFont(&UI_FONT);
+    M5.Display.setFont(uiFont());
     M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
     M5.Display.setTextDatum(middle_center);
     M5.Display.setTextSize(1);
     M5.Display.drawString("LOADING...", 160, 100);
     requestLampPresets(currentLight);
     M5.Display.fillScreen(TFT_BLACK);
-    drawSettingsNav();
     drawBatteryIndicator();
   }
 
   const int sqW = 60, cols = 4;
   const int spacing = 10;
   const int startX = 25;
-  const int rowY[2] = { 26, 116 };
+  const int rowY[2] = { 36, 126 };
 
   uint8_t count = lightPresetCount[currentLight];
 
@@ -769,7 +916,7 @@ void drawPresetsPage() {
       M5.Display.fillRect(x, y, sqW, sqW, M5.Display.color565(30, 30, 30));
     }
 
-    M5.Display.setFont(&UI_FONT);
+    M5.Display.setFont(uiFont());
     M5.Display.setTextColor(M5.Display.color565(100, 100, 100), TFT_BLACK);
     M5.Display.setTextDatum(top_center);
     M5.Display.setTextSize(1);
@@ -778,48 +925,103 @@ void drawPresetsPage() {
   }
 }
 
-// ---------- DRAW SETTINGS NAV BAR ----------
-void drawSettingsNav() {
-  M5.Display.startWrite();
-  M5.Display.fillRect(0, SNAV_Y, 320, SNAV_H, TFT_BLACK);
-
-  int cy = SNAV_Y + SNAV_H / 2;
-
-  // Left triangle (always active — circular)
-  M5.Display.fillTriangle(
-    SNAV_BTN_W / 2 - 6, cy,
-    SNAV_BTN_W / 2 + 6, cy - 7,
-    SNAV_BTN_W / 2 + 6, cy + 7,
-    SNAV_COL_ACT);
-
-  // Right triangle (always active — circular)
-  M5.Display.fillTriangle(
-    320 - SNAV_BTN_W / 2 + 6, cy,
-    320 - SNAV_BTN_W / 2 - 6, cy - 7,
-    320 - SNAV_BTN_W / 2 - 6, cy + 7,
-    SNAV_COL_ACT);
-
-  // Page name
-  const char* name = settingsPageNames[currentPage - PAGE_PRESETS];
-  M5.Display.setFont(&UI_FONT);
-  M5.Display.setTextColor(SNAV_COL_ACT, TFT_BLACK);
-  M5.Display.setTextDatum(middle_center);
-  M5.Display.setTextSize(1);
-  M5.Display.drawString(upper(name), SNAV_TITLE_X + SNAV_TITLE_W / 2, cy);
-
-  M5.Display.endWrite();
+// ---------- BUTTON HINT LINE ----------
+// Draws small lines at y=237 aligned with the three sliders (x=30, 120, 210, w=80).
+// The B line width is passed explicitly so it can be animated.
+void drawButtonHint(bool showA, bool showB, bool showC, int wB = 80) {
+  const int sw = 80, sp = BUTTON_SPACING;
+  const int sx = (320 - (sw * 3 + sp * 2)) / 2;  // 30
+  const int bx = sx + sw + sp;                     // 120
+  uint16_t grey = M5.Display.color565(60, 60, 60);
+  int y = 237, h = 2;
+  M5.Display.fillRect(0, y, 320, h, TFT_BLACK);
+  if (showA) M5.Display.fillRect(sx,           y, sw,        h, grey);
+  if (showB && wB > 0) M5.Display.fillRect(bx, y, wB,        h, grey);
+  if (showC) M5.Display.fillRect(sx+(sw+sp)*2, y, sw,        h, grey);
 }
 
-// ---------- HANDLE SETTINGS NAV TAP ----------
-void handleSettingsNavTap(int tx, int ty) {
-  if (tx < SNAV_BTN_W) {
-    // Left — previous, wrap around
-    uint8_t next = (currentPage <= PAGE_PRESETS) ? PAGE_MODE : currentPage - 1;
+// Called every loop tick to animate the B hint line shrinking with AUTO_RETURN_TIMEOUT.
+void updateBHintLine() {
+  if (currentPage == PAGE_LOADING || currentPage == PAGE_LIGHT_SELECT) return;
+  bool acActive = IS_SETTINGS_PAGE(currentPage);
+  bool bActive  = IS_SETTINGS_PAGE(currentPage)
+               || currentPage == PAGE_PRESETS
+               || currentPage == PAGE_LIGHT_MAIN
+               || currentPage == PAGE_SETUP;
+  if (!bActive) return;
+
+  const int sw = 80, sp = BUTTON_SPACING;
+  const int bx = (320 - (sw * 3 + sp * 2)) / 2 + sw + sp;  // 120
+  uint16_t grey = M5.Display.color565(60, 60, 60);
+  int y = 237, h = 2;
+
+  if (!autoReturnEnabled) {
+    // No countdown — keep full-width line permanently
+    M5.Display.fillRect(bx, y, sw, h, grey);
+    return;
+  }
+
+  unsigned long elapsed = millis() - lastPageChangeTime;
+  float progress = constrain((float)elapsed / AUTO_RETURN_TIMEOUT, 0.0f, 1.0f);
+  int wB = (int)(sw * (1.0f - progress));
+  M5.Display.fillRect(bx, y, sw, h, TFT_BLACK);
+  if (wB > 0) M5.Display.fillRect(bx, y, wB, h, grey);
+}
+
+// ---------- DRAW PAGE TITLE ----------
+// Settings sub-page name, centered in the top bar (replaces the old
+// bottom-nav title).
+void drawPageTitle() {
+  const char* name;
+  if (currentPage == PAGE_PRESETS)      name = "Presets";
+  else if (IS_SETTINGS_PAGE(currentPage)) name = settingsPageNames[currentPage - PAGE_HSV];
+  else return;
+
+  M5.Display.fillRect(0, LIGHT_BAR_Y, 320, LIGHT_BAR_HEIGHT, TFT_BLACK);
+  M5.Display.setFont(&fonts::UI_FONT);   // always small — title bar is only 25px
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  M5.Display.setTextDatum(middle_center);
+  M5.Display.setTextSize(1);
+  M5.Display.drawString(upper(name), 160, LIGHT_BAR_Y + LIGHT_BAR_HEIGHT / 2);
+}
+
+
+// ---------- HANDLE HARDWARE A/B/C BUTTONS ----------
+// A = one settings sub-page to the left, C = one to the right (wraps,
+// mirrors the SNAV nav-bar triangles). B = up a level (settings sub-page or
+// Presets -> Light Main -> Light Select).
+void handleHardwareButtons() {
+  bool a = M5.BtnA.wasPressed();
+  bool b = M5.BtnB.wasPressed();
+  bool c = M5.BtnC.wasPressed();
+  if (!a && !b && !c) return;
+
+  unsigned long now = millis();
+  if (now - lastInteractionTime < DEBOUNCE) return;
+  lastInteractionTime = now;
+  lastTouchTime = now;
+
+  // Wake the display without navigating if it was asleep
+  if (!displayOn) {
+    M5.Display.setBrightness(128);
+    displayOn = true;
+    return;
+  }
+
+  if (a && IS_SETTINGS_PAGE(currentPage)) {
+    uint8_t prev = (currentPage <= PAGE_HSV) ? PAGE_RANDOM : currentPage - 1;
+    navigateToPage(prev, true);
+  } else if (c && IS_SETTINGS_PAGE(currentPage)) {
+    uint8_t next = (currentPage >= PAGE_RANDOM) ? PAGE_HSV : currentPage + 1;
     navigateToPage(next, true);
-  } else if (tx >= 320 - SNAV_BTN_W) {
-    // Right — next, wrap around
-    uint8_t next = (currentPage >= PAGE_MODE) ? PAGE_PRESETS : currentPage + 1;
-    navigateToPage(next, true);
+  } else if (b) {
+    if (IS_SETTINGS_PAGE(currentPage) || currentPage == PAGE_PRESETS) {
+      navigateToPage(PAGE_LIGHT_MAIN, true);
+    } else if (currentPage == PAGE_LIGHT_MAIN) {
+      navigateToPage(PAGE_LIGHT_SELECT, true);
+    } else if (currentPage == PAGE_SETUP) {
+      navigateToPage(PAGE_LIGHT_SELECT, true);
+    }
   }
 }
 
@@ -835,11 +1037,21 @@ void drawUI() {
     case PAGE_COLOR_SELECTOR: drawColorSelectorPage();  break;
     case PAGE_SETTINGS:       drawSettingsPage();       break;
     case PAGE_MODE:           drawModePage();           break;
+    case PAGE_RANDOM:         drawRandomPage();         break;
+    case PAGE_SETUP:          drawSetupPage();          break;
   }
 
   if (currentPage != PAGE_LOADING) {
-    if (IS_SETTINGS_PAGE(currentPage)) drawSettingsNav();
-    drawBatteryIndicator();  // Always top-right on all pages
+    if (IS_SETTINGS_PAGE(currentPage) || currentPage == PAGE_PRESETS) drawPageTitle();
+    drawBatteryIndicator();
+
+    bool acActive = IS_SETTINGS_PAGE(currentPage);
+    bool bActive  = IS_SETTINGS_PAGE(currentPage)
+                 || currentPage == PAGE_PRESETS
+                 || currentPage == PAGE_LIGHT_MAIN
+                 || currentPage == PAGE_SETUP;
+    if (acActive || bActive)
+      drawButtonHint(acActive, bActive, acActive);
   }
 }
 
@@ -883,8 +1095,8 @@ void drawLightBar() {
 
 // Pre-render HSV gradient into wheelBg sprite (runs once on first page visit)
 void buildColorWheel() {
-  for (int y = 0; y < WHEEL_HEIGHT; y++) {
-    float yNorm = (float)y / (WHEEL_HEIGHT - 1);
+  for (int y = 0; y < wheelHeight; y++) {
+    float yNorm = (float)y / (wheelHeight - 1);
     uint8_t sat, val;
     if (yNorm < 0.5f) {
       sat = (uint8_t)(yNorm * 2.0f * 255);
@@ -909,7 +1121,7 @@ void drawColorWheelCanvas() {
   wheelBg.pushSprite(&canvas, 0, 0);
 
   int cx = constrain((int)(cwX * (WHEEL_WIDTH  - 1)), 0, WHEEL_WIDTH  - 1);
-  int cy = constrain((int)(cwY * (WHEEL_HEIGHT - 1)), 0, WHEEL_HEIGHT - 1);
+  int cy = constrain((int)(cwY * (wheelHeight - 1)), 0, wheelHeight - 1);
 
   uint8_t r, g, b;
   HSVtoRGB(currentHue, currentSat, currentVal, r, g, b);
@@ -964,7 +1176,7 @@ void drawBatteryIndicator() {
   M5.Display.setFont(&fonts::Font0);
   M5.Display.setTextSize(1.0f);
   M5.Display.setTextDatum(middle_right);
-  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  M5.Display.setTextColor(M5.Display.color565(100, 100, 100), TFT_BLACK);
   M5.Display.drawString(buf, BATTERY_INDICATOR_X - BATTERY_INDICATOR_RADIUS - 3, BATTERY_INDICATOR_Y + 1);
 
   // Draw battery indicator circle
@@ -983,6 +1195,7 @@ void switchToLight(uint8_t lightIndex) {
   lightMode[currentLight]    = currentMode;
   lightSpeed[currentLight]   = currentSpeed;
   lightFadeout[currentLight] = currentFadeout;
+  lightFx[currentLight]      = currentFx;
 
   // Switch to new light
   currentLight = lightIndex;
@@ -995,10 +1208,11 @@ void switchToLight(uint8_t lightIndex) {
   currentMode    = lightMode[currentLight];
   currentSpeed   = lightSpeed[currentLight];
   currentFadeout = lightFadeout[currentLight];
+  currentFx      = lightFx[currentLight];
 
-  Serial.printf("Switched to Light %d (%s) H=%d S=%d V=%d ON=%d Mode=%d Speed=%d Fade=%d\n",
+  Serial.printf("Switched to Light %d (%s) H=%d S=%d V=%d ON=%d Mode=%d Speed=%d Fade=%d Fx=%d\n",
                 currentLight + 1, lightNames[currentLight],
-                currentHue, currentSat, currentVal, currentOn, currentMode, currentSpeed, currentFadeout);
+                currentHue, currentSat, currentVal, currentOn, currentMode, currentSpeed, currentFadeout, currentFx);
 
   // Update light bar to show active light indicator
   drawLightBar();
@@ -1008,16 +1222,66 @@ void switchToLight(uint8_t lightIndex) {
   sendColorData();
 }
 
+// ---------- DRAW SETUP CUBE ICON ----------
+// Draws an isometric-style cube (top + left + right face) centred at (cx, cy).
+// s = half-width of the cube (diamond half-span).
+// Small circle used as the setup button indicator.
+void drawSetupDot(int cx, int cy, uint16_t col) {
+  M5.Display.fillCircle(cx, cy, 8, col);
+}
+
+// ---------- DRAW SETUP PAGE ----------
+void drawSetupPage() {
+  M5.Display.fillRect(0, WHEEL_Y, 320, SNAV_Y - WHEEL_Y, TFT_BLACK);
+
+  uint16_t grey   = M5.Display.color565(100, 100, 100);
+  uint16_t white  = TFT_WHITE;
+  uint16_t active = M5.Display.color565(180, 180, 180);
+
+  const int rowH  = 50;
+  const int startY = WHEEL_Y + 10;
+  const int labelX = 20;
+  const int btnX   = 240;
+  const int btnW   = 60;
+  const int btnH   = 32;
+
+  struct { const char* label; bool value; const char* on; const char* off; } toggles[] = {
+    { "Beep",        beepEnabled,       "ON",    "OFF"  },
+    { "Auto Return", autoReturnEnabled, "ON",    "OFF"  },
+    { "Font Size",   uiFontSize > 1,    "LARGE", "SMALL"},
+  };
+
+  for (int i = 0; i < 3; i++) {
+    int y = startY + i * rowH;
+    // Label
+    M5.Display.setFont(uiFont());
+    M5.Display.setTextSize(1);
+    M5.Display.setTextDatum(middle_left);
+    M5.Display.setTextColor(grey, TFT_BLACK);
+    M5.Display.drawString(toggles[i].label, labelX, y + btnH / 2);
+    // Toggle button
+    uint16_t btnCol = toggles[i].value ? active : M5.Display.color565(40, 40, 40);
+    M5.Display.fillRect(btnX, y, btnW, btnH, btnCol);
+    M5.Display.setTextDatum(middle_center);
+    M5.Display.setTextColor(toggles[i].value ? TFT_BLACK : grey, btnCol);
+    M5.Display.drawString(toggles[i].value ? toggles[i].on : toggles[i].off,
+                          btnX + btnW / 2, y + btnH / 2);
+  }
+}
+
 // ---------- DRAW LIGHT SELECT PAGE ----------
 void drawLightSelectPage() {
   if (numLights == 0) {
     // No lights found — show message only
-    M5.Display.setFont(&UI_FONT);
+    M5.Display.setFont(uiFont());
     M5.Display.setTextSize(1);
     M5.Display.setTextDatum(middle_center);
     M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
     M5.Display.drawString("NO DEVICES", 160, 100);
     M5.Display.drawString("FOUND", 160, 120);
+    M5.Display.setTextColor(M5.Display.color565(100, 100, 100), TFT_BLACK);
+    M5.Display.drawString("TAP TO SCAN", 160, 150);
+    drawSetupDot(20, 20, M5.Display.color565(90, 90, 90));
     return;
   }
 
@@ -1046,12 +1310,15 @@ void drawLightSelectPage() {
     }
 
     // Draw label below square
-    M5.Display.setFont(&UI_FONT);
+    M5.Display.setFont(uiFont());
     M5.Display.setTextColor(M5.Display.color565(100, 100, 100), TFT_BLACK);
     M5.Display.setTextDatum(top_center);
     M5.Display.setTextSize(1);
     M5.Display.drawString(upper(lightNames[i]), x + squareSize / 2, y + squareSize + 6);
   }
+
+  // Setup diamond — always visible in upper left
+  drawSetupDot(20, 20, M5.Display.color565(90, 90, 90));
 }
 
 // ---------- DRAW LIGHT MAIN PAGE ----------
@@ -1064,7 +1331,7 @@ void drawLightMainPage() {
   int startX = (320 - totalWidth) / 2;  // Center horizontally
   int y = (240 - squareSize) / 2;  // Center vertically
   
-  const char* labels[3] = {"On/Off", "Color", "Settings"};
+  const char* labels[3] = {"On/Off", "Presets", "Settings"};
   
   for (int i = 0; i < 3; i++) {
     int x = startX + (i * (squareSize + BUTTON_SPACING));
@@ -1108,7 +1375,7 @@ void drawLightMainPage() {
     }
     
     // Draw label below square
-    M5.Display.setFont(&UI_FONT);
+    M5.Display.setFont(uiFont());
     M5.Display.setTextColor(M5.Display.color565(100, 100, 100));  // Dark grey
     M5.Display.setTextDatum(top_center);
     M5.Display.setTextSize(1);
@@ -1125,9 +1392,9 @@ void drawColorSelectorPage() {
 // ---------- DRAW HSV PAGE ----------
 void drawHSVPage() {
   int sliderWidth  = 80;
-  int sliderHeight = 150;
+  int sliderHeight = 150 + NAV_EXTRA;
   int startX       = (320 - (sliderWidth * 3 + BUTTON_SPACING * 2)) / 2;
-  int centerY      = (WHEEL_Y + SNAV_Y) / 2 - 15;
+  int centerY      = (WHEEL_Y + SNAV_Y) / 2 - 15 + NAV_EXTRA / 2;
 
   // Hue (0-255)
   drawVerticalSlider(startX, centerY, sliderWidth, sliderHeight, currentHue, 0, 255);
@@ -1145,12 +1412,11 @@ void drawHSVPage() {
 // ---------- DRAW MODE PAGE ----------
 void drawModePage() {
   int squareSize = 80;
-  int totalWidth = (squareSize * 3) + (BUTTON_SPACING * 2);
+  int totalWidth = (squareSize * 2) + BUTTON_SPACING;
   int startX     = (320 - totalWidth) / 2;
   int y          = (240 - squareSize) / 2;
   int leftX      = startX;
-  int midX       = startX + squareSize + BUTTON_SPACING;
-  int rightX     = startX + (squareSize + BUTTON_SPACING) * 2;
+  int rightX     = startX + squareSize + BUTTON_SPACING;
 
   // Clear content area
   M5.Display.fillRect(0, WHEEL_Y, 320, SNAV_Y - WHEEL_Y, TFT_BLACK);
@@ -1163,7 +1429,7 @@ void drawModePage() {
   } else {
     sprintf(modeName, "Mode %d", currentMode);
   }
-  M5.Display.setFont(&fonts::Font4);
+  M5.Display.setFont(uiFont());
   M5.Display.setTextColor(TFT_WHITE);
   M5.Display.setTextDatum(middle_center);
   M5.Display.setTextSize(1);
@@ -1171,40 +1437,45 @@ void drawModePage() {
 
   // Prev button
   M5.Display.fillRect(leftX, y, squareSize, squareSize, TFT_WHITE);
-  M5.Display.setFont(&UI_FONT);
+  M5.Display.setFont(uiFont());
   M5.Display.setTextColor(M5.Display.color565(100, 100, 100));
   M5.Display.setTextDatum(top_center);
   M5.Display.setTextSize(1);
   M5.Display.drawString("PREV", leftX + squareSize / 2, y + squareSize + 6);
 
-  // Random button (middle)
-  M5.Display.fillRect(midX, y, squareSize, squareSize, TFT_WHITE);
-  M5.Display.setFont(&UI_FONT);
-  M5.Display.setTextColor(M5.Display.color565(100, 100, 100));
-  M5.Display.setTextDatum(top_center);
-  M5.Display.setTextSize(1);
-  M5.Display.drawString("RANDOM", midX + squareSize / 2, y + squareSize + 6);
-
   // Next button
   M5.Display.fillRect(rightX, y, squareSize, squareSize, TFT_WHITE);
-  M5.Display.setFont(&UI_FONT);
+  M5.Display.setFont(uiFont());
   M5.Display.setTextColor(M5.Display.color565(100, 100, 100));
   M5.Display.setTextDatum(top_center);
   M5.Display.setTextSize(1);
   M5.Display.drawString("NEXT", rightX + squareSize / 2, y + squareSize + 6);
 }
 
+// ---------- DRAW RANDOM PAGE ----------
+void drawRandomPage() {
+  // Clear content area
+  M5.Display.fillRect(0, WHEEL_Y, 320, SNAV_Y - WHEEL_Y, TFT_BLACK);
+
+  int diceSize = 80;
+  int x = (320 - diceSize) / 2;
+  int y = (240 - diceSize) / 2;
+
+  M5.Display.fillRect(x, y, diceSize, diceSize, TFT_WHITE);
+  drawDiceFace(x, y, diceSize, diceFace);
+}
+
 // ---------- DRAW SETTINGS PAGE ----------
 void drawSettingsPage() {
-  // 3 vertical sliders: Brightness, Speed, Fade — aligned with main page buttons
+  // 3 vertical sliders: FX, Speed, Fade
   int sliderWidth  = 80;
-  int sliderHeight = 150;
+  int sliderHeight = 150 + NAV_EXTRA;
   int startX       = (320 - (sliderWidth * 3 + BUTTON_SPACING * 2)) / 2;
-  int centerY      = (WHEEL_Y + SNAV_Y) / 2 - 15;
+  int centerY      = (WHEEL_Y + SNAV_Y) / 2 - 15 + NAV_EXTRA / 2;
 
-  // Brightness (0-255)
-  drawVerticalSlider(startX, centerY, sliderWidth, sliderHeight, currentVal, 0, 255);
-  drawSliderLabel(startX, centerY, sliderWidth, sliderHeight, "Bright");
+  // FX (0-255)
+  drawVerticalSlider(startX, centerY, sliderWidth, sliderHeight, currentFx, 0, 255);
+  drawSliderLabel(startX, centerY, sliderWidth, sliderHeight, "FX");
 
   // Speed (0-255)
   drawVerticalSlider(startX + (sliderWidth + BUTTON_SPACING), centerY, sliderWidth, sliderHeight, currentSpeed, 0, 255);
@@ -1240,11 +1511,82 @@ void drawVerticalSlider(int x, int centerY, int width, int height, int value, in
 void drawSliderLabel(int x, int centerY, int width, int height, const char* label) {
   int y = centerY + height/2 + 6;  // 6px below slider
 
-  M5.Display.setFont(&UI_FONT);  // Small sans-serif font
+  M5.Display.setFont(uiFont());  // Small sans-serif font
   M5.Display.setTextColor(M5.Display.color565(100, 100, 100));  // Dark grey
   M5.Display.setTextDatum(top_center);
   M5.Display.setTextSize(1);
   M5.Display.drawString(upper(label), x + width/2, y);
+}
+
+// ---------- DRAW DICE FACE ----------
+// Draws a dice pip pattern (1-6) centered within an x,y / size×size square.
+void drawDiceFace(int x, int y, int size, int face) {
+  int pad = size / 5;
+  int cx[3] = { x + pad, x + size / 2, x + size - pad };
+  int cy[3] = { y + pad, y + size / 2, y + size - pad };
+  int r = size / 12;
+  uint16_t col = TFT_BLACK;
+
+  switch (face) {
+    case 1:
+      M5.Display.fillCircle(cx[1], cy[1], r, col);
+      break;
+    case 2:
+      M5.Display.fillCircle(cx[0], cy[0], r, col);
+      M5.Display.fillCircle(cx[2], cy[2], r, col);
+      break;
+    case 3:
+      M5.Display.fillCircle(cx[0], cy[0], r, col);
+      M5.Display.fillCircle(cx[1], cy[1], r, col);
+      M5.Display.fillCircle(cx[2], cy[2], r, col);
+      break;
+    case 4:
+      M5.Display.fillCircle(cx[0], cy[0], r, col);
+      M5.Display.fillCircle(cx[2], cy[0], r, col);
+      M5.Display.fillCircle(cx[0], cy[2], r, col);
+      M5.Display.fillCircle(cx[2], cy[2], r, col);
+      break;
+    case 5:
+      M5.Display.fillCircle(cx[0], cy[0], r, col);
+      M5.Display.fillCircle(cx[2], cy[0], r, col);
+      M5.Display.fillCircle(cx[1], cy[1], r, col);
+      M5.Display.fillCircle(cx[0], cy[2], r, col);
+      M5.Display.fillCircle(cx[2], cy[2], r, col);
+      break;
+    case 6:
+      M5.Display.fillCircle(cx[0], cy[0], r, col);
+      M5.Display.fillCircle(cx[2], cy[0], r, col);
+      M5.Display.fillCircle(cx[0], cy[1], r, col);
+      M5.Display.fillCircle(cx[2], cy[1], r, col);
+      M5.Display.fillCircle(cx[0], cy[2], r, col);
+      M5.Display.fillCircle(cx[2], cy[2], r, col);
+      break;
+  }
+}
+
+// ---------- ROLL RANDOM COLOR ----------
+// Rolls the dice face to a different number and randomizes the current
+// light's mode, color, speed and fadeout. Caller is responsible for
+// sendColorData() / playClick() / redrawing.
+void rollRandomColor() {
+  uint8_t newFace;
+  do { newFace = random(1, 7); } while (newFace == diceFace);
+  diceFace = newFace;
+
+  currentMode    = random(0, lightMaxMode[currentLight] + 1);
+  currentHue     = random(256);
+  currentSat     = random(100, 256);
+  currentVal     = random(80, 256);
+  currentSpeed   = random(256);
+  currentFadeout = random(256);
+  currentFx      = random(256);
+  lightMode[currentLight]    = currentMode;
+  lightHue[currentLight]     = currentHue;
+  lightSat[currentLight]     = currentSat;
+  lightVal[currentLight]     = currentVal;
+  lightSpeed[currentLight]   = currentSpeed;
+  lightFadeout[currentLight] = currentFadeout;
+  lightFx[currentLight]      = currentFx;
 }
 
 // Draw mode +/- buttons: two square white buttons (width × width).
@@ -1302,8 +1644,9 @@ void checkAutoReturn() {
   
   unsigned long now = millis();
   if (now - lastPageChangeTime >= AUTO_RETURN_TIMEOUT) {
-    // Return to previous page, or Light Select if at main
     if (currentPage == PAGE_LIGHT_MAIN) {
+      navigateToPage(PAGE_LIGHT_SELECT);
+    } else if (currentPage == PAGE_SETUP) {
       navigateToPage(PAGE_LIGHT_SELECT);
     } else {
       navigateToPage(PAGE_LIGHT_MAIN);
@@ -1318,29 +1661,36 @@ void handleTouch() {
   int touchX = touch.x;
   int touchY = touch.y;
   
-  // Single debounce check for ALL interactions
+  // Debounce for button taps — skip when already dragging a slider
   unsigned long now = millis();
-  if (now - lastInteractionTime < DEBOUNCE) {
+  bool onSliderPage = (currentPage == PAGE_HSV || currentPage == PAGE_SETTINGS);
+  if (!(onSliderPage && wasTouching) && now - lastInteractionTime < DEBOUNCE) {
     wasTouching = true;
     return;
   }
   
-  // Reset auto-return timer on any touch
-  lastPageChangeTime = now;
+  // Reset auto-return timer on any touch (except setup page — auto-return must still fire there)
+  if (currentPage != PAGE_SETUP) lastPageChangeTime = now;
 
-
-  // Settings sub-pages nav bar tap
-  if (IS_SETTINGS_PAGE(currentPage) && touchY >= SNAV_Y) {
-    lastInteractionTime = now;
-    handleSettingsNavTap(touchX, touchY);
-    wasTouching = true;
-    return;
-  }
 
   switch (currentPage) {
     case PAGE_LIGHT_SELECT:
       {
-        if (numLights == 0) break;  // Nothing to tap
+        // Diamond (setup) button — upper left, always present
+        if (touchX >= 0 && touchX <= 44 && touchY >= 0 && touchY <= 44) {
+          lastInteractionTime = now;
+          playClick();
+          navigateToPage(PAGE_SETUP);
+          wasTouching = true;
+          return;
+        }
+
+        if (numLights == 0) {
+          lastInteractionTime = now;
+          rescanDevices();
+          wasTouching = true;
+          return;
+        }
 
         int squareSize = 80;
         int totalWidth = (squareSize * numLights) + (BUTTON_SPACING * (numLights - 1));
@@ -1360,9 +1710,11 @@ void handleTouch() {
             currentMode    = lightMode[currentLight];
             currentSpeed   = lightSpeed[currentLight];
             currentFadeout = lightFadeout[currentLight];
+            currentFx      = lightFx[currentLight];
             // Proactively request presets so they're ready when the user opens Presets
             if (!lightPresetsLoaded[currentLight]) {
               struct_message req = {};
+              req.magic = LIGHT_PROTOCOL_MAGIC;
               req.requestPresets = true;
               esp_now_send(lightMacAddresses[currentLight], (uint8_t*)&req, sizeof(req));
             }
@@ -1413,7 +1765,7 @@ void handleTouch() {
                 }
               }
             } else if (i == 1) {
-              navigateToPage(PAGE_COLOR_SELECTOR, true);
+              navigateToPage(PAGE_PRESETS, true);
             } else if (i == 2) {
               navigateToPage(lastSettingsPage, true);  // Return to last visited settings sub-page
             }
@@ -1430,7 +1782,7 @@ void handleTouch() {
         const int sqW = 60, cols = 4;
         const int spacing = 10;
         const int startX = 25;
-        const int rowY[2] = { 26, 116 };
+        const int rowY[2] = { 36, 126 };
 
         uint8_t count = lightPresetCount[currentLight];
         for (int i = 0; i < count; i++) {
@@ -1448,6 +1800,7 @@ void handleTouch() {
             currentMode    = lightPresets[currentLight][i].mode;
             currentSpeed   = lightPresets[currentLight][i].speed;
             currentFadeout = lightPresets[currentLight][i].fadeout;
+            currentFx      = lightPresets[currentLight][i].fx;
             lightHue[currentLight]     = currentHue;
             lightSat[currentLight]     = currentSat;
             lightVal[currentLight]     = currentVal;
@@ -1455,6 +1808,7 @@ void handleTouch() {
             lightMode[currentLight]    = currentMode;
             lightSpeed[currentLight]   = currentSpeed;
             lightFadeout[currentLight] = currentFadeout;
+            lightFx[currentLight]      = currentFx;
             lastInteractionTime = now;
             playClick();
             sendColorData();
@@ -1469,7 +1823,7 @@ void handleTouch() {
       {
         // Color wheel does not use debounce (needs continuous dragging)
         if (touchX >= WHEEL_X && touchX < WHEEL_X + WHEEL_WIDTH &&
-            touchY >= WHEEL_Y && touchY < WHEEL_Y + WHEEL_HEIGHT) {
+            touchY >= WHEEL_Y && touchY < WHEEL_Y + wheelHeight) {
 
           // If light is off, turn it on when user selects a color
           if (!currentOn) {
@@ -1480,7 +1834,7 @@ void handleTouch() {
           // Edge-snap: touching within 12 px of an edge maps to exactly 0 or 1
           #define WHEEL_SNAP 12
           cwX = constrain((float)(touchX - WHEEL_X - WHEEL_SNAP) / (WHEEL_WIDTH  - WHEEL_SNAP * 2), 0.0f, 1.0f);
-          cwY = constrain((float)(touchY - WHEEL_Y - WHEEL_SNAP) / (WHEEL_HEIGHT - WHEEL_SNAP * 2), 0.0f, 1.0f);
+          cwY = constrain((float)(touchY - WHEEL_Y - WHEEL_SNAP) / (wheelHeight - WHEEL_SNAP * 2), 0.0f, 1.0f);
 
           currentHue = (uint8_t)(cwX * 255.0f);
           float yNorm = cwY;
@@ -1505,9 +1859,9 @@ void handleTouch() {
     case PAGE_HSV:
       {
         int sliderWidth  = 80;
-        int sliderHeight = 150;
+        int sliderHeight = 150 + NAV_EXTRA;
         int startX       = (320 - (sliderWidth * 3 + BUTTON_SPACING * 2)) / 2;
-        int centerY      = (WHEEL_Y + SNAV_Y) / 2 - 15;
+        int centerY      = (WHEEL_Y + SNAV_Y) / 2 - 15 + NAV_EXTRA / 2;
         int sliderY      = centerY - sliderHeight / 2;
 
         int column = -1;
@@ -1556,11 +1910,11 @@ void handleTouch() {
 
     case PAGE_SETTINGS:
       {
-        // 3 sliders: Brightness, Speed, Fade
+        // 3 sliders: FX, Speed, Fade
         int sliderWidth  = 80;
-        int sliderHeight = 150;
+        int sliderHeight = 150 + NAV_EXTRA;
         int startX       = (320 - (sliderWidth * 3 + BUTTON_SPACING * 2)) / 2;
-        int centerY      = (WHEEL_Y + SNAV_Y) / 2 - 15;
+        int centerY      = (WHEEL_Y + SNAV_Y) / 2 - 15 + NAV_EXTRA / 2;
         int sliderY      = centerY - sliderHeight / 2;
 
         int column = -1;
@@ -1577,9 +1931,9 @@ void handleTouch() {
           int oldValue = 0;
 
           if (column == 0) {
-            oldValue = currentVal;    currentVal    = constrain(newValue, 0, 255); lightVal[currentLight]    = currentVal;
+            oldValue = currentFx;      currentFx      = constrain(newValue, 0, 255); lightFx[currentLight]      = currentFx;
           } else if (column == 1) {
-            oldValue = currentSpeed;  currentSpeed  = constrain(newValue, 0, 255); lightSpeed[currentLight]  = currentSpeed;
+            oldValue = currentSpeed;   currentSpeed   = constrain(newValue, 0, 255); lightSpeed[currentLight]   = currentSpeed;
           } else if (column == 2) {
             oldValue = currentFadeout; currentFadeout = constrain(newValue, 0, 255); lightFadeout[currentLight] = currentFadeout;
           }
@@ -1588,7 +1942,7 @@ void handleTouch() {
             sliderWasUsed = true;
             sendColorData();
             int sliderX = startX + column * (sliderWidth + BUTTON_SPACING);
-            uint8_t drawVal = (column == 0) ? currentVal : (column == 1) ? currentSpeed : currentFadeout;
+            uint8_t drawVal = (column == 0) ? currentFx : (column == 1) ? currentSpeed : currentFadeout;
             drawVerticalSlider(sliderX, centerY, sliderWidth, sliderHeight, drawVal, 0, 255);
           }
         }
@@ -1600,11 +1954,10 @@ void handleTouch() {
     case PAGE_MODE:
       {
         int squareSize = 80;
-        int totalWidth = (squareSize * 3) + (BUTTON_SPACING * 2);
+        int totalWidth = (squareSize * 2) + BUTTON_SPACING;
         int startX     = (320 - totalWidth) / 2;
         int leftX      = startX;
-        int midX       = startX + squareSize + BUTTON_SPACING;
-        int rightX     = startX + (squareSize + BUTTON_SPACING) * 2;
+        int rightX     = startX + squareSize + BUTTON_SPACING;
         int btnY       = (240 - squareSize) / 2;
 
         if (!wasTouching) {
@@ -1613,25 +1966,12 @@ void handleTouch() {
 
           if (touchX >= leftX && touchX <= leftX + squareSize &&
               touchY >= btnY  && touchY <= btnY + squareSize) {
-            currentMode = constrain(currentMode - 1, 0, lightMaxMode[currentLight]);
+            currentMode = (currentMode <= 0) ? lightMaxMode[currentLight] : currentMode - 1;
             changed = (currentMode != oldMode);
           } else if (touchX >= rightX && touchX <= rightX + squareSize &&
                      touchY >= btnY   && touchY <= btnY + squareSize) {
-            currentMode = constrain(currentMode + 1, 0, lightMaxMode[currentLight]);
+            currentMode = (currentMode >= lightMaxMode[currentLight]) ? 0 : currentMode + 1;
             changed = (currentMode != oldMode);
-          } else if (touchX >= midX && touchX <= midX + squareSize &&
-                     touchY >= btnY  && touchY <= btnY + squareSize) {
-            currentHue    = random(256);
-            currentSat    = random(100, 256);
-            currentVal    = random(80, 256);
-            currentSpeed  = random(256);
-            currentFadeout = random(256);
-            lightHue[currentLight]    = currentHue;
-            lightSat[currentLight]    = currentSat;
-            lightVal[currentLight]    = currentVal;
-            lightSpeed[currentLight]  = currentSpeed;
-            lightFadeout[currentLight] = currentFadeout;
-            changed = true;
           }
 
           if (changed) {
@@ -1642,6 +1982,41 @@ void handleTouch() {
           }
         }
 
+        wasTouching = true;
+      }
+      break;
+
+    case PAGE_RANDOM:
+      {
+        if (!wasTouching) {
+          rollRandomColor();
+          sendColorData();
+          playClick();
+          drawRandomPage();
+        }
+        wasTouching = true;
+      }
+      break;
+
+    case PAGE_SETUP:
+      {
+        if (!wasTouching) {
+          const int btnX = 240, btnW = 60, btnH = 32;
+          const int startY = WHEEL_Y + 10, rowH = 50;
+          for (int i = 0; i < 3; i++) {
+            int y = startY + i * rowH;
+            if (touchX >= btnX && touchX <= btnX + btnW &&
+                touchY >= y    && touchY <= y + btnH) {
+              playClick();
+              if      (i == 0) beepEnabled       = !beepEnabled;
+              else if (i == 1) autoReturnEnabled  = !autoReturnEnabled;
+              else if (i == 2) uiFontSize         = (uiFontSize == 1) ? 2 : 1;
+              saveSetupPrefs();
+              drawSetupPage();
+              break;
+            }
+          }
+        }
         wasTouching = true;
       }
       break;
@@ -1685,78 +2060,117 @@ void checkSleep() {
 }
 
 // ---------- SETUP ACCELEROMETER ----------
+// Write one byte to MPU6886 on the internal I2C bus
+static void mpu6886Write(uint8_t reg, uint8_t val) {
+  M5.In_I2C.writeRegister8(0x68, reg, val, 400000UL);
+}
+
+// Read one byte from MPU6886
+static uint8_t mpu6886Read(uint8_t reg) {
+  return M5.In_I2C.readRegister8(0x68, reg, 400000UL);
+}
+
+// Read 6 bytes (3 × int16) accel data from MPU6886
+static bool mpu6886ReadAccel(float &ax, float &ay, float &az) {
+  uint8_t buf[6];
+  if (!M5.In_I2C.readRegister(0x68, 0x3B, buf, 6, 400000UL)) return false;
+  // ±2 g range → 16384 LSB/g
+  ax = (int16_t)(buf[0] << 8 | buf[1]) / 16384.0f;
+  ay = (int16_t)(buf[2] << 8 | buf[3]) / 16384.0f;
+  az = (int16_t)(buf[4] << 8 | buf[5]) / 16384.0f;
+  return true;
+}
+
 void setupAccelerometer() {
-  // M5Unified handles IMU initialization
-  // Enable IMU
-  M5.Imu.begin();
-  
-  Serial.println("Accelerometer initialized");
-  
-  // Print initial accelerometer reading for debugging
-  auto imu_update = M5.Imu.update();
-  if (imu_update) {
-    auto data = M5.Imu.getImuData();
-    Serial.printf("Initial accel: X=%.2f Y=%.2f Z=%.2f\n", 
-                  data.accel.x, data.accel.y, data.accel.z);
+  // M5.begin() already initialised the built-in IMU — log what was detected
+  auto imuType = M5.Imu.getType();
+  Serial.printf("Built-in IMU type: %d (%s)\n", imuType,
+    imuType == m5::imu_t::imu_none    ? "none" :
+    imuType == m5::imu_t::imu_mpu6886 ? "MPU6886" :
+    imuType == m5::imu_t::imu_sh200q  ? "SH200Q" :
+    imuType == m5::imu_t::imu_mpu9250 ? "MPU9250" :
+    imuType == m5::imu_t::imu_bmi270  ? "BMI270" : "unknown");
+
+  delay(50);
+  if (imuType != m5::imu_t::imu_none) {
+    auto ok = M5.Imu.update();
+    if (ok) {
+      auto d = M5.Imu.getImuData();
+      Serial.printf("Built-in IMU OK — accel: X=%.2f Y=%.2f Z=%.2f\n",
+                    d.accel.x, d.accel.y, d.accel.z);
+    } else {
+      Serial.println("WARNING: built-in IMU update failed");
+    }
+  }
+
+  // Probe M5Go Bottom2 MPU6886 at I2C 0x68
+  // WHO_AM_I register (0x75) returns 0x19 for MPU6886
+  uint8_t whoami = mpu6886Read(0x75);
+  if (whoami == 0x19) {
+    mpu6886Write(0x6B, 0x00);  // wake up, internal oscillator
+    mpu6886Write(0x1C, 0x00);  // accel ±2 g
+    hasBottomIMU = true;
+    float ax, ay, az;
+    mpu6886ReadAccel(ax, ay, az);
+    Serial.printf("Bottom MPU6886 OK — accel: X=%.2f Y=%.2f Z=%.2f\n", ax, ay, az);
   } else {
-    Serial.println("WARNING: IMU update failed!");
+    Serial.printf("Bottom MPU6886 not found (WHO_AM_I=0x%02X)\n", whoami);
   }
 }
 
 // ---------- CHECK ACCELEROMETER ----------
 bool checkAccelerometer() {
   static float lastX = 0, lastY = 0, lastZ = 0;
+  static float lastBX = 0, lastBY = 0, lastBZ = 0;
   static bool initialized = false;
+  static bool bottomInitialized = false;
   static unsigned long lastCheckTime = 0;
   unsigned long now = millis();
-  
-  // Check every 50ms for better responsiveness
-  if (now - lastCheckTime < 50) {
-    return false;
-  }
+
+  if (now - lastCheckTime < 50) return false;
   lastCheckTime = now;
-  
-  auto imu_update = M5.Imu.update();
-  if (!imu_update) {
-    return false;
+
+  bool motion = false;
+
+  // --- Built-in IMU (BMI270 on CoreS3, MPU6886 on Core2) ---
+  if (M5.Imu.getType() != m5::imu_t::imu_none && M5.Imu.update()) {
+    auto data = M5.Imu.getImuData();
+    if (!initialized) {
+      lastX = data.accel.x; lastY = data.accel.y; lastZ = data.accel.z;
+      initialized = true;
+    } else {
+      float maxDelta = max(abs(data.accel.x - lastX),
+                      max(abs(data.accel.y - lastY),
+                          abs(data.accel.z - lastZ)));
+      lastX = data.accel.x; lastY = data.accel.y; lastZ = data.accel.z;
+      if (maxDelta > ACCEL_THRESHOLD) {
+        Serial.printf(">>> MOTION (built-in IMU) delta=%.2f g\n", maxDelta);
+        motion = true;
+      }
+    }
   }
-  
-  auto data = M5.Imu.getImuData();
-  
-  // Initialize baseline on first run
-  if (!initialized) {
-    lastX = data.accel.x;
-    lastY = data.accel.y;
-    lastZ = data.accel.z;
-    initialized = true;
-    return false;
+
+  // --- M5Go Bottom2 MPU6886 at I2C 0x68 ---
+  if (hasBottomIMU) {
+    float ax, ay, az;
+    if (mpu6886ReadAccel(ax, ay, az)) {
+      if (!bottomInitialized) {
+        lastBX = ax; lastBY = ay; lastBZ = az;
+        bottomInitialized = true;
+      } else {
+        float maxDelta = max(abs(ax - lastBX),
+                        max(abs(ay - lastBY),
+                            abs(az - lastBZ)));
+        lastBX = ax; lastBY = ay; lastBZ = az;
+        if (maxDelta > ACCEL_THRESHOLD) {
+          Serial.printf(">>> MOTION (bottom MPU6886) delta=%.2f g\n", maxDelta);
+          motion = true;
+        }
+      }
+    }
   }
-  
-  // Calculate change in each axis
-  float deltaX = abs(data.accel.x - lastX);
-  float deltaY = abs(data.accel.y - lastY);
-  float deltaZ = abs(data.accel.z - lastZ);
-  float maxDelta = max(deltaX, max(deltaY, deltaZ));
-  
-  // Update last values
-  lastX = data.accel.x;
-  lastY = data.accel.y;
-  lastZ = data.accel.z;
-  
-  // Debug output
-  if (maxDelta > 0.1) {  // Only print significant changes
-    Serial.printf("Accel: X=%.2f Y=%.2f Z=%.2f | Delta: X=%.2f Y=%.2f Z=%.2f (max=%.2f)\n", 
-                  data.accel.x, data.accel.y, data.accel.z,
-                  deltaX, deltaY, deltaZ, maxDelta);
-  }
-  
-  // Trigger on any axis change exceeding threshold
-  if (maxDelta > ACCEL_THRESHOLD) {
-    Serial.printf(">>> MOTION DETECTED! Delta=%.2f g (threshold=%.2f)\n", maxDelta, ACCEL_THRESHOLD);
-    return true;
-  }
-  
-  return false;
+
+  return motion;
 }
 
 // ---------- UPPERCASE HELPER ----------
@@ -1772,14 +2186,8 @@ const char* upper(const char* s) {
 
 // ---------- CLICK FEEDBACK ----------
 void playClick() {
-
-  // if (isCore2) {
-  //   M5.Power.setVibration(255); delay(75);
-  //   M5.Power.setVibration(0);   delay(10);
-  // } else {
-     M5.Speaker.tone(4000, 10);
-  // }
-
+  if (!beepEnabled) return;
+  M5.Speaker.tone(4000, 10);
 }
 
 // ---------- HSV TO RGB CONVERSION ----------
@@ -1819,64 +2227,77 @@ void HSVtoRGB(uint8_t h, uint8_t s, uint8_t v, uint8_t &r, uint8_t &g, uint8_t &
 }
 
 
+// ---------- M5GO LED BAR ----------
+// Sets all 10 LEDs to the active light's color, or off if the light is off.
+void updateM5GoLEDs() {
+  if (currentOn) {
+    uint8_t r, g, b;
+    HSVtoRGB(currentHue, currentSat, currentVal, r, g, b);
+    fill_solid(m5goLeds, M5GO_LED_NUM, CRGB(r, g, b));
+  } else {
+    fill_solid(m5goLeds, M5GO_LED_NUM, CRGB::Black);
+  }
+  FastLED.show();
+}
+
 // ---------- SHOW LOADING SCREEN ----------
 void showLoadingScreen() {
   M5.Display.fillScreen(TFT_BLACK);
 
-  // Center of screen
-  int centerY = 120;  // 240 / 2
+  int centerY    = 120;
   int lineHeight = 3;
-  int margin = 20;  // Empty space on each side
-
-  // Animate line growing from left to right
-  int maxWidth = 320 - (2 * margin);  // Screen width minus margins (280px)
-  int startX = margin;  // Start at left margin
-  int steps = 20;  // Number of animation steps
+  int margin     = 20;
+  int maxWidth   = 320 - (2 * margin);
+  int startX     = margin;
+  int steps      = 20;
 
   for (int i = 0; i <= steps; i++) {
     int currentWidth = map(i, 0, steps, 0, maxWidth);
-
-    // Draw the growing line from left to right
-    M5.Display.fillRect(startX, centerY - lineHeight/2, currentWidth, lineHeight, TFT_WHITE);
-
-    delay(15);  // Animation speed
+    M5.Display.fillRect(startX, centerY - lineHeight / 2, currentWidth, lineHeight, TFT_WHITE);
+    // Fade LED bar in: brightness 0 → 64, warm white colour
+    FastLED.setBrightness(map(i, 0, steps, 0, 64));
+    fill_solid(m5goLeds, M5GO_LED_NUM, CRGB(255, 200, 120));
+    FastLED.show();
+    delay(15);
   }
 
-  // Keep full line visible briefly before continuing
   delay(100);
-
 }
 
 void showShutdownAnimation() {
-  // Reverse of showLoadingScreen: line shrinks from right to left, then power off.
-  // Runs in a blocking loop — no input is processed during shutdown.
-
   int centerY   = 120;
   int lineHeight = 3;
   int margin     = 20;
-  int maxWidth   = 320 - (2 * margin);   // 280 px
+  int maxWidth   = 320 - (2 * margin);
   int startX     = margin;
   int steps      = 30;
 
-  // Clear UI, show full white line (mirror of end-state of startup animation)
+  // Capture current LED color before we start fading
+  uint8_t r = 255, g = 255, b = 255;
+  if (currentOn) HSVtoRGB(currentHue, currentSat, currentVal, r, g, b);
+
   M5.Display.fillScreen(TFT_BLACK);
   M5.Display.fillRect(startX, centerY - lineHeight / 2, maxWidth, lineHeight, TFT_WHITE);
   delay(200);
 
-  // Shrink line from right to left
   int prevWidth = maxWidth;
   for (int i = steps - 1; i >= 0; i--) {
     int currentWidth = map(i, 0, steps, 0, maxWidth);
-    // Erase only the right-side pixels that disappear in this step
     M5.Display.fillRect(startX + currentWidth,
                         centerY - lineHeight / 2,
                         prevWidth - currentWidth,
                         lineHeight,
                         TFT_BLACK);
     prevWidth = currentWidth;
+    // Fade LED bar out: brightness 64 → 0
+    FastLED.setBrightness(map(i, 0, steps - 1, 0, 64));
+    fill_solid(m5goLeds, M5GO_LED_NUM, CRGB(r, g, b));
+    FastLED.show();
     delay(30);
   }
 
+  fill_solid(m5goLeds, M5GO_LED_NUM, CRGB::Black);
+  FastLED.show();
   delay(100);
   M5.Power.powerOff();
 }
