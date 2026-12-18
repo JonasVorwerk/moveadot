@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Move a Dot — Firmware Installer</title>
+  <title>Move a Dot</title>
   <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
   <style>
     body {
@@ -16,16 +16,44 @@
     }
     h1 { font-size: 1.4rem; margin-bottom: 4px; }
     .subtitle { color: #666; margin-top: 0; margin-bottom: 32px; font-size: 0.95rem; }
-    .device {
+
+    /* The three selections */
+    .choice {
+      display: block;
       background: #fff;
       border: 1px solid #e0e0e0;
       border-radius: 12px;
-      padding: 20px 24px;
       margin-bottom: 16px;
+      color: inherit;
+      text-decoration: none;
+      transition: border-color 0.15s, box-shadow 0.15s;
     }
-    .device h2 { margin: 0 0 4px; font-size: 1rem; }
-    .device p { margin: 0 0 16px; font-size: 0.85rem; color: #777; }
+    .choice:hover { border-color: #bbb; box-shadow: 0 2px 8px rgba(0,0,0,0.05); }
+    .choice-head {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 20px 24px;
+      cursor: pointer;
+      list-style: none;
+    }
+    .choice-head::-webkit-details-marker { display: none; }
+    .choice-text { flex: 1; }
+    .choice h2 { margin: 0 0 4px; font-size: 1rem; }
+    .choice p  { margin: 0; font-size: 0.85rem; color: #777; }
+    .arrow { color: #aaa; font-size: 1.1rem; transition: transform 0.2s; }
+    details[open] .arrow { transform: rotate(90deg); }
+
+    /* Firmware devices inside the Firmware update selection */
+    .devices { padding: 0 24px 8px; }
+    .device {
+      border-top: 1px solid #eee;
+      padding: 16px 0;
+    }
+    .device h3 { margin: 0 0 2px; font-size: 0.95rem; }
+    .device p  { margin: 0 0 12px; }
     esp-web-install-button { display: block; }
+
     .note {
       font-size: 0.8rem;
       color: #999;
@@ -36,36 +64,60 @@
 </head>
 <body>
   <h1>Move a Dot</h1>
-  <p class="subtitle">Connect your device via USB, then click Install.</p>
+  <p class="subtitle">Connect your device via USB, then choose what to do.</p>
 
-  <div class="device">
-    <h2>Remote</h2>
-    <p>M5Stack CoreS3 &mdash; ESP32-S3</p>
-    <esp-web-install-button manifest="manifest.json"></esp-web-install-button>
-  </div>
+  <details class="choice" id="firmware">
+    <summary class="choice-head">
+      <div class="choice-text">
+        <h2>Firmware update</h2>
+        <p>Install the latest firmware on the remote or a fixture</p>
+      </div>
+      <span class="arrow">›</span>
+    </summary>
+    <div class="devices">
+      <div class="device">
+        <h3>Remote</h3>
+        <p>M5Stack CoreS3 &mdash; ESP32-S3</p>
+        <esp-web-install-button manifest="manifest.json"></esp-web-install-button>
+      </div>
+      <div class="device">
+        <h3>Circle</h3>
+        <p>Adafruit Huzzah &mdash; ESP8266</p>
+        <esp-web-install-button manifest="manifest-circle.json"></esp-web-install-button>
+      </div>
+      <div class="device">
+        <h3>NanoCircle</h3>
+        <p>Adafruit Huzzah &mdash; ESP8266</p>
+        <esp-web-install-button manifest="manifest-nanocircle.json"></esp-web-install-button>
+      </div>
+    </div>
+  </details>
 
-  <div class="device">
-    <h2>Circle</h2>
-    <p>Adafruit Huzzah &mdash; ESP8266</p>
-    <esp-web-install-button manifest="manifest-circle.json"></esp-web-install-button>
-  </div>
+  <a class="choice" href="remote-control.html">
+    <div class="choice-head">
+      <div class="choice-text">
+        <h2>Remote Control</h2>
+        <p>Control all lights through the remote</p>
+      </div>
+      <span class="arrow">›</span>
+    </div>
+  </a>
 
-  <div class="device">
-    <h2>NanoCircle</h2>
-    <p>Adafruit Huzzah &mdash; ESP8266</p>
-    <esp-web-install-button manifest="manifest-nanocircle.json"></esp-web-install-button>
-  </div>
-
-  <div style="margin-top: 32px; padding-top: 24px; border-top: 1px solid #e0e0e0;">
-    <a href="remote-control.html" style="display: inline-block; background: #1a1a1a; color: #fff; text-decoration: none; border-radius: 8px; padding: 10px 20px; font-size: 0.9rem; font-weight: 500;">Remote Control →</a>
-    <p style="margin-top: 8px; font-size: 0.8rem; color: #999;">Control all lights through the remote via USB</p>
-  </div>
-
-  <div style="margin-top: 24px;">
-    <a href="control.html" style="display: inline-block; background: #1a1a1a; color: #fff; text-decoration: none; border-radius: 8px; padding: 10px 20px; font-size: 0.9rem; font-weight: 500;">Fixture Control →</a>
-    <p style="margin-top: 8px; font-size: 0.8rem; color: #999;">Set colours and effects via USB serial</p>
-  </div>
+  <a class="choice" href="control.html">
+    <div class="choice-head">
+      <div class="choice-text">
+        <h2>Fixture Control</h2>
+        <p>Set colours and effects on a single fixture plugged in directly</p>
+      </div>
+      <span class="arrow">›</span>
+    </div>
+  </a>
 
   <p class="note">Requires Chrome or Edge. Firefox and Safari do not support WebSerial.</p>
+
+  <script>
+    // Open the firmware section directly when linked as index.html#firmware
+    if (location.hash === '#firmware') document.getElementById('firmware').open = true;
+  </script>
 </body>
 </html>
