@@ -1,0 +1,12 @@
+{
+  "name": "Remote Firmware (Core2)",
+  "version": "1.0.0",
+  "builds": [
+    {
+      "chipFamily": "ESP32",
+      "parts": [
+        { "path": "_firmware/remote-core2/remote.ino.merged.bin", "offset": 0 }
+      ]
+    }
+  ]
+}

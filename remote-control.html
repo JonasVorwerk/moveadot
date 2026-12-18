@@ -380,13 +380,14 @@
       $('connect').textContent = 'Disconnect';
       setStatus('Waiting for remote…');
 
-      // The remote may reboot when the port opens; keep saying hello until it answers
+      // The remote may reboot when the port opens (Core2), and its startup scan can
+      // take several seconds; keep saying hello for up to 20 s until it answers
       const ok = await new Promise(resolve => {
         helloResolve = () => resolve(true);
         let tries = 0;
         const t = setInterval(() => {
           if (!helloResolve || !port) { clearInterval(t); if (!port) resolve(false); return; }
-          if (++tries > 20) { clearInterval(t); helloResolve = null; resolve(false); return; }
+          if (++tries > 40) { clearInterval(t); helloResolve = null; resolve(false); return; }
           sendLine('HELLO');
         }, 500);
         sendLine('HELLO');
