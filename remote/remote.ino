@@ -283,6 +283,19 @@ bool lightStateReceived[MAX_LIGHTS];
 // M5Go Bottom2 MPU6886 — true when detected on I2C bus at 0x68
 bool hasBottomIMU = false;
 
+// ---------- USB SERIAL CONTROL STATE ----------
+// Bit i set = light i's state changed and still has to be reported.
+// Set from both loop() and the ESP-NOW receive callback (Wi-Fi task), so
+// it's updated atomically; it's printed only from loop() so lines from the
+// two tasks never interleave.
+volatile uint32_t serialStateDirty = 0;
+
+// Set when a serial command changed something the screen shows; the
+// screen is redrawn once after commands stop arriving (see loop()).
+bool          serialUiDirty     = false;
+unsigned long serialUiChangedAt = 0;
+
+
 // ---------- FUNCTION DECLARATIONS ----------
 void setupESPNow();
 void requestLightStates();
@@ -324,6 +337,9 @@ bool checkAccelerometer();
 void HSVtoRGB(uint8_t h, uint8_t s, uint8_t v, uint8_t &r, uint8_t &g, uint8_t &b);
 void playClick();
 void updateM5GoLEDs();
+void markSerialStateDirty(int idx);
+void checkSerialCommands();
+void flushSerialState();
 
 // ---------- BOARD DETECTION ----------
 // Detected once in setup(); used to branch hardware-specific code.
@@ -374,7 +390,13 @@ void setup() {
 
   loadSetupPrefs();
 
-  M5.Display.setRotation(1);
+  // Keep M5GFX's own default rotation (landscape, right way up) instead of
+  // forcing one: M5GFX 0.3.x changed CoreS3/SE/Core2 to native rotation 0,
+  // so the old hard-coded setRotation(1) turned the screen 90° to portrait.
+  // As a safety net, force landscape if a library version ever boots portrait.
+  if (M5.Display.width() < M5.Display.height()) {
+    M5.Display.setRotation((M5.Display.getRotation() + 1) & 3);
+  }
   M5.Display.setBrightness(128);
 
   // Reserve a thin strip at the bottom of the touch panel for the emulated
@@ -555,6 +577,17 @@ void loop() {
     }
   }
   
+  // USB serial control (remote-control.html): run received commands,
+  // report changed light states, and redraw the screen once commands have
+  // stopped arriving for a moment (not on every slider step from the page).
+  checkSerialCommands();
+  flushSerialState();
+  if (serialUiDirty && !isTouching && currentPage != PAGE_LOADING &&
+      millis() - serialUiChangedAt >= 150) {
+    serialUiDirty = false;
+    drawUI();
+  }
+
   // Check for sleep conditions
   checkSleep();
 
@@ -670,6 +703,7 @@ void OnDataRecvFromLight(const esp_now_recv_info_t *recv_info, const uint8_t *da
       lightFadeout[i] = msg->fadeout;
       lightFx[i]      = msg->fx;
       lightStateReceived[i] = true;
+      markSerialStateDirty(i);
       Serial.printf("State received from Light %d (%s): H=%d S=%d V=%d ON=%d Mode=%d Speed=%d Fade=%d Fx=%d\n",
                     i + 1, lightNames[i], msg->h, msg->s, msg->v, msg->power, msg->mode, msg->speed, msg->fadeout, msg->fx);
       break;
@@ -876,6 +910,208 @@ void sendColorData() {
   }
 
   updateM5GoLEDs();
+  markSerialStateDirty(currentLight);
+}
+
+// ---------- USB SERIAL CONTROL ----------
+// Line-based text protocol over the USB cable, used by remote-control.html
+// (Web Serial). Every reply line starts with an UPPERCASE keyword and a
+// colon, so the page can tell them apart from the ordinary debug prints
+// that share the same serial port. Light indexes are 0-based. Commands:
+//
+//   HELLO                       -> HELLO:remote,1          (protocol version)
+//   LIST                        -> LIGHT:i,maxMode,name  + STATE:... per light, then END:LIST
+//   GET i                       -> STATE:i,h,s,v,power,mode,speed,fadeout,fx
+//   SET i,h,s,v,power,mode,speed,fadeout,fx   -> applies + sends to light i, then STATE:...
+//   MODES i                     -> MODE:i,index,name per mode, then END:MODES,i
+//   PRESETS i                   -> PRESET:i,j,h,s,v,power,mode,speed,fadeout,fx,name, then END:PRESETS,i
+//   PRESET i,j                  -> applies preset j of light i, then STATE:...
+//   REFRESH                     -> re-reads every light's state, then STATE:... per light
+//   SCAN                        -> rediscovers lights, then the LIST reply
+//
+// Errors reply ERR:<reason>. Changes made on the touchscreen (or state
+// read back from a light) are also reported as STATE: lines, so the page
+// stays in sync without polling.
+
+#define SERIAL_PROTOCOL_VERSION 1
+#define SERIAL_LINE_MAX 96
+
+// (serialStateDirty / serialUiDirty are declared with the other globals.)
+
+void markSerialStateDirty(int idx) {
+  if (idx < 0 || idx >= MAX_LIGHTS) return;
+  __atomic_fetch_or(&serialStateDirty, (uint32_t)1 << idx, __ATOMIC_RELAXED);
+}
+
+void printSerialState(int i) {
+  Serial.printf("STATE:%d,%d,%d,%d,%d,%d,%d,%d,%d\n", i,
+                lightHue[i], lightSat[i], lightVal[i], lightOn[i] ? 1 : 0,
+                lightMode[i], lightSpeed[i], lightFadeout[i], lightFx[i]);
+}
+
+void flushSerialState() {
+  uint32_t dirty = __atomic_exchange_n(&serialStateDirty, (uint32_t)0, __ATOMIC_RELAXED);
+  for (int i = 0; i < numLights; i++) {
+    if (dirty & ((uint32_t)1 << i)) printSerialState(i);
+  }
+}
+
+void printSerialList() {
+  for (int i = 0; i < numLights; i++) {
+    Serial.printf("LIGHT:%d,%d,%s\n", i, lightMaxMode[i], lightNames[i]);
+    printSerialState(i);
+  }
+  Serial.println("END:LIST");
+}
+
+// Sends light idx's stored state (light* arrays) to that light. When idx is
+// the light selected on the touchscreen, its working copy (current*) is
+// updated too so the remote's own UI shows the new values.
+void sendLightFromArrays(int idx) {
+  if (idx == currentLight) {
+    currentHue     = lightHue[idx];
+    currentSat     = lightSat[idx];
+    currentVal     = lightVal[idx];
+    currentOn      = lightOn[idx];
+    currentMode    = lightMode[idx];
+    currentSpeed   = lightSpeed[idx];
+    currentFadeout = lightFadeout[idx];
+    currentFx      = lightFx[idx];
+    sendColorData();  // also updates the M5Go LEDs and marks the state dirty
+  } else {
+    struct_message msg = {};
+    msg.magic   = LIGHT_PROTOCOL_MAGIC;
+    msg.h       = lightHue[idx];
+    msg.s       = lightSat[idx];
+    msg.v       = lightVal[idx];
+    msg.power   = lightOn[idx];
+    msg.mode    = lightMode[idx];
+    msg.speed   = lightSpeed[idx];
+    msg.fadeout = lightFadeout[idx];
+    msg.fx      = lightFx[idx];
+    if (esp_now_send(lightMacAddresses[idx], (uint8_t*)&msg, sizeof(msg)) != ESP_OK) {
+      Serial.printf("Error sending to Light %d\n", idx + 1);
+    }
+    markSerialStateDirty(idx);
+  }
+  serialUiDirty     = true;
+  serialUiChangedAt = millis();
+}
+
+// Parses up to maxVals comma-separated integers from s. Returns the count.
+int parseSerialInts(const char* s, int* vals, int maxVals) {
+  int n = 0;
+  while (*s && n < maxVals) {
+    char* end;
+    long v = strtol(s, &end, 10);
+    if (end == s) break;
+    vals[n++] = (int)v;
+    s = end;
+    while (*s == ',' || *s == ' ') s++;
+  }
+  return n;
+}
+
+static inline uint8_t clampByte(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
+
+void handleSerialLine(char* line) {
+  // Split "CMD args" at the first space
+  char* args = strchr(line, ' ');
+  if (args) { *args++ = '\0'; while (*args == ' ') args++; } else { args = line + strlen(line); }
+  for (char* p = line; *p; p++) *p = toupper(*p);
+
+  int v[10];
+  int n = parseSerialInts(args, v, 10);
+  bool hasLight = (n >= 1 && v[0] >= 0 && v[0] < numLights);
+
+  if (strcmp(line, "HELLO") == 0) {
+    Serial.printf("HELLO:remote,%d\n", SERIAL_PROTOCOL_VERSION);
+  } else if (strcmp(line, "LIST") == 0) {
+    printSerialList();
+  } else if (strcmp(line, "GET") == 0) {
+    if (!hasLight) { Serial.println("ERR:bad light"); return; }
+    printSerialState(v[0]);
+  } else if (strcmp(line, "SET") == 0) {
+    if (!hasLight) { Serial.println("ERR:bad light"); return; }
+    if (n < 9)     { Serial.println("ERR:SET needs i,h,s,v,power,mode,speed,fadeout,fx"); return; }
+    int i = v[0];
+    if (v[5] < 0 || v[5] > lightMaxMode[i]) { Serial.println("ERR:bad mode"); return; }
+    lightHue[i]     = clampByte(v[1]);
+    lightSat[i]     = clampByte(v[2]);
+    lightVal[i]     = clampByte(v[3]);
+    lightOn[i]      = v[4] != 0;
+    lightMode[i]    = v[5];
+    lightSpeed[i]   = clampByte(v[6]);
+    lightFadeout[i] = clampByte(v[7]);
+    lightFx[i]      = clampByte(v[8]);
+    sendLightFromArrays(i);
+  } else if (strcmp(line, "MODES") == 0) {
+    if (!hasLight) { Serial.println("ERR:bad light"); return; }
+    int i = v[0];
+    if (!lightModeNamesLoaded[i]) requestLampModeNames(i);
+    for (int m = 0; m <= lightMaxMode[i] && m < MAX_MODES_REMOTE; m++) {
+      Serial.printf("MODE:%d,%d,%s\n", i, m, lightModeNames[i][m]);
+    }
+    Serial.printf("END:MODES,%d\n", i);
+  } else if (strcmp(line, "PRESETS") == 0) {
+    if (!hasLight) { Serial.println("ERR:bad light"); return; }
+    int i = v[0];
+    if (!lightPresetsLoaded[i]) requestLampPresets(i);
+    for (int j = 0; j < lightPresetCount[i]; j++) {
+      const LampPreset& p = lightPresets[i][j];
+      char name[sizeof(p.name) + 1];
+      memcpy(name, p.name, sizeof(p.name));
+      name[sizeof(p.name)] = '\0';
+      Serial.printf("PRESET:%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%s\n", i, j,
+                    p.h, p.s, p.v, p.power ? 1 : 0, p.mode, p.speed, p.fadeout, p.fx, name);
+    }
+    Serial.printf("END:PRESETS,%d\n", i);
+  } else if (strcmp(line, "PRESET") == 0) {
+    if (!hasLight) { Serial.println("ERR:bad light"); return; }
+    int i = v[0];
+    if (n < 2 || v[1] < 0 || v[1] >= lightPresetCount[i]) { Serial.println("ERR:bad preset"); return; }
+    const LampPreset& p = lightPresets[i][v[1]];
+    lightHue[i]     = p.h;
+    lightSat[i]     = p.s;
+    lightVal[i]     = p.v;
+    lightOn[i]      = p.power;
+    lightMode[i]    = p.mode;
+    lightSpeed[i]   = p.speed;
+    lightFadeout[i] = p.fadeout;
+    lightFx[i]      = p.fx;
+    sendLightFromArrays(i);
+  } else if (strcmp(line, "REFRESH") == 0) {
+    requestLightStates();  // replies mark each light dirty -> STATE lines
+    serialUiDirty     = true;
+    serialUiChangedAt = millis();
+  } else if (strcmp(line, "SCAN") == 0) {
+    rescanDevices();       // redraws the screen itself
+    printSerialList();
+  } else if (line[0] != '\0') {
+    Serial.println("ERR:unknown command");
+  }
+}
+
+// Reads whatever has arrived on USB serial without blocking and runs each
+// complete line. Called once per loop().
+void checkSerialCommands() {
+  static char buf[SERIAL_LINE_MAX];
+  static size_t len = 0;
+  static bool overflow = false;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\r') continue;
+    if (c == '\n') {
+      if (overflow) Serial.println("ERR:line too long");
+      else { buf[len] = '\0'; handleSerialLine(buf); }
+      len = 0;
+      overflow = false;
+    } else if (len < SERIAL_LINE_MAX - 1) {
+      buf[len++] = c;
+    } else {
+      overflow = true;
+    }
+  }
 }
 
 // ---------- DRAW UI ----------

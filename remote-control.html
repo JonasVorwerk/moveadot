@@ -1,0 +1,534 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Remote Control</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #111;
+      color: #eee;
+      min-height: 100vh;
+      padding: 32px 16px 48px;
+    }
+
+    header {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      margin-bottom: 28px;
+    }
+
+    h1 {
+      font-size: 1.1rem;
+      font-weight: 500;
+      letter-spacing: 0.05em;
+      color: #888;
+      margin-bottom: 20px;
+      text-transform: uppercase;
+    }
+
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+
+    button {
+      font: inherit;
+      border: none;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: opacity 0.15s, background 0.15s;
+    }
+    button:disabled { opacity: 0.4; cursor: default; }
+
+    .primary {
+      background: #fff;
+      color: #111;
+      padding: 10px 24px;
+      font-size: 0.9rem;
+      font-weight: 600;
+    }
+    .primary:hover:not(:disabled) { opacity: 0.85; }
+
+    .secondary {
+      background: #222;
+      color: #bbb;
+      padding: 10px 16px;
+      font-size: 0.85rem;
+    }
+    .secondary:hover:not(:disabled) { background: #2c2c2c; }
+
+    #status {
+      font-size: 0.8rem;
+      color: #666;
+      margin-top: 12px;
+      min-height: 1.2em;
+      text-align: center;
+    }
+    #status.ok  { color: #4caf50; }
+    #status.err { color: #f44336; }
+
+    #lights {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+      gap: 20px;
+      max-width: 1000px;
+      margin: 0 auto;
+    }
+
+    .card {
+      background: #181818;
+      border-radius: 14px;
+      padding: 18px;
+    }
+
+    .card-head {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+
+    .swatch {
+      width: 36px;
+      height: 36px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      box-shadow: inset 0 0 0 1px rgba(255,255,255,0.08);
+      transition: background 0.1s, opacity 0.2s;
+    }
+    .card.off .swatch { opacity: 0.25; }
+
+    .name { flex: 1; font-size: 1rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    /* Power toggle */
+    .toggle { position: relative; width: 48px; height: 28px; flex-shrink: 0; }
+    .toggle input { opacity: 0; width: 0; height: 0; }
+    .toggle span {
+      position: absolute; inset: 0; background: #333; border-radius: 14px;
+      cursor: pointer; transition: background 0.2s;
+    }
+    .toggle span::before {
+      content: ''; position: absolute; width: 22px; height: 22px; left: 3px; top: 3px;
+      background: #fff; border-radius: 50%; transition: transform 0.2s;
+    }
+    .toggle input:checked + span { background: #4caf50; }
+    .toggle input:checked + span::before { transform: translateX(20px); }
+
+    .row { margin-bottom: 14px; }
+    .row-label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.75rem;
+      color: #777;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      margin-bottom: 6px;
+    }
+    .row-label .val { color: #aaa; font-variant-numeric: tabular-nums; }
+
+    input[type=range] {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 10px;
+      border-radius: 5px;
+      background: #333;
+      outline: none;
+    }
+    input[type=range]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 22px; height: 22px; border-radius: 50%;
+      background: #fff; cursor: pointer;
+      box-shadow: 0 1px 4px rgba(0,0,0,0.5);
+    }
+    input[type=range]::-moz-range-thumb {
+      width: 22px; height: 22px; border-radius: 50%; border: none;
+      background: #fff; cursor: pointer;
+    }
+    .hue { background: linear-gradient(to right, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00) !important; }
+
+    select {
+      width: 100%;
+      font: inherit;
+      font-size: 0.9rem;
+      background: #222;
+      color: #eee;
+      border: none;
+      border-radius: 8px;
+      padding: 9px 10px;
+    }
+
+    details { margin-top: 4px; }
+    summary {
+      font-size: 0.75rem;
+      color: #777;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      cursor: pointer;
+      margin-bottom: 12px;
+      user-select: none;
+    }
+
+    .presets { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 6px; }
+    .preset {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      background: none;
+      color: #aaa;
+      font-size: 0.7rem;
+      padding: 0;
+    }
+    .preset i {
+      display: block; width: 100%; aspect-ratio: 1; border-radius: 10px;
+      box-shadow: inset 0 0 0 1px rgba(255,255,255,0.08);
+    }
+    .preset:hover i { box-shadow: inset 0 0 0 2px rgba(255,255,255,0.5); }
+    .preset span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .empty { font-size: 0.8rem; color: #555; }
+
+    #note { font-size: 0.8rem; color: #555; text-align: center; margin-top: 28px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Remote Control</h1>
+    <div class="actions">
+      <button id="connect" class="primary">Connect remote</button>
+      <button id="refresh" class="secondary" disabled>Refresh</button>
+      <button id="scan" class="secondary" disabled>Scan for lights</button>
+    </div>
+    <div id="status"></div>
+  </header>
+
+  <div id="lights"></div>
+
+  <p id="note">Plug the remote into this computer with USB. Requires Chrome or Edge (Web Serial).</p>
+
+  <template id="card-tpl">
+    <div class="card">
+      <div class="card-head">
+        <div class="swatch"></div>
+        <div class="name"></div>
+        <label class="toggle"><input type="checkbox" data-k="power"><span></span></label>
+      </div>
+      <div class="row">
+        <div class="row-label">Hue <span class="val" data-v="h"></span></div>
+        <input type="range" class="hue" min="0" max="255" data-k="h">
+      </div>
+      <div class="row">
+        <div class="row-label">Saturation <span class="val" data-v="s"></span></div>
+        <input type="range" min="0" max="255" data-k="s">
+      </div>
+      <div class="row">
+        <div class="row-label">Brightness <span class="val" data-v="v"></span></div>
+        <input type="range" min="0" max="255" data-k="v">
+      </div>
+      <div class="row">
+        <div class="row-label">Mode</div>
+        <select data-k="mode"></select>
+      </div>
+      <details>
+        <summary>Effect settings</summary>
+        <div class="row">
+          <div class="row-label">Speed <span class="val" data-v="speed"></span></div>
+          <input type="range" min="0" max="255" data-k="speed">
+        </div>
+        <div class="row">
+          <div class="row-label">Fade-out <span class="val" data-v="fadeout"></span></div>
+          <input type="range" min="0" max="255" data-k="fadeout">
+        </div>
+        <div class="row">
+          <div class="row-label">FX <span class="val" data-v="fx"></span></div>
+          <input type="range" min="0" max="255" data-k="fx">
+        </div>
+      </details>
+      <details class="presets-box">
+        <summary>Presets</summary>
+        <div class="presets"><span class="empty">Loading…</span></div>
+      </details>
+    </div>
+  </template>
+
+  <script>
+    // Talks to remote.ino's USB serial protocol (see "USB SERIAL CONTROL"
+    // in remote/remote.ino). Reply lines start with KEYWORD: — anything
+    // else on the port is the remote's debug output and is ignored.
+    const FIELDS = ['h', 's', 'v', 'power', 'mode', 'speed', 'fadeout', 'fx'];
+    const SEND_INTERVAL = 50;   // ms between SET commands per light while dragging
+    const ECHO_HOLD     = 400;  // ms to ignore incoming STATE for a light after a local change
+
+    const $ = id => document.getElementById(id);
+    let port = null, writer = null, reader = null;
+    let lights = [];            // index -> { name, maxMode, state, modes[], presets[], el, ... }
+    let helloResolve = null;
+
+    function setStatus(msg, cls = '') {
+      $('status').textContent = msg;
+      $('status').className = cls;
+    }
+
+    // FastLED-style HSV (0-255) to CSS colour, close enough for a preview swatch
+    function hsvCss(h, s, v) {
+      const hh = h / 255 * 6, ss = s / 255, vv = v / 255;
+      const i = Math.floor(hh) % 6, f = hh - Math.floor(hh);
+      const p = vv * (1 - ss), q = vv * (1 - ss * f), t = vv * (1 - ss * (1 - f));
+      const [r, g, b] = [[vv,t,p],[q,vv,p],[p,vv,t],[p,q,vv],[t,p,vv],[vv,p,q]][i];
+      return `rgb(${Math.round(r*255)},${Math.round(g*255)},${Math.round(b*255)})`;
+    }
+
+    // ---------- serial I/O ----------
+    async function sendLine(line) {
+      if (!writer) return;
+      try { await writer.write(new TextEncoder().encode(line + '\n')); }
+      catch (e) { console.warn('write failed', e); }
+    }
+
+    async function readLoop() {
+      const decoder = new TextDecoder();
+      let buf = '';
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          let nl;
+          while ((nl = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, nl).replace(/\r$/, '');
+            buf = buf.slice(nl + 1);
+            handleLine(line);
+          }
+        }
+      } catch (e) {
+        console.warn('read ended', e);
+      }
+      disconnected();
+    }
+
+    function handleLine(line) {
+      const m = /^([A-Z]+):(.*)$/.exec(line);
+      if (!m) return;  // debug output
+      const [, kw, rest] = m;
+      // Split off the first n comma fields; the remainder (a name) may contain commas
+      const split = n => {
+        const parts = rest.split(',');
+        return [...parts.slice(0, n).map(Number), parts.slice(n).join(',')];
+      };
+
+      switch (kw) {
+        case 'HELLO':
+          if (helloResolve) { helloResolve(); helloResolve = null; }
+          break;
+        case 'LIGHT': {
+          const [i, maxMode, name] = split(2);
+          if (!lights[i]) lights[i] = { modes: [], presets: null };
+          Object.assign(lights[i], { name, maxMode });
+          break;
+        }
+        case 'STATE': {
+          const [i, ...vals] = rest.split(',').map(Number);
+          const L = lights[i];
+          if (!L || vals.length < 8) break;
+          if (Date.now() - (L.lastLocal || 0) < ECHO_HOLD) break;  // don't fight a drag in progress
+          L.state = Object.fromEntries(FIELDS.map((k, n) => [k, vals[n]]));
+          if (L.el) renderState(i);
+          break;
+        }
+        case 'END':
+          if (rest === 'LIST') onList();
+          break;
+        case 'MODE': {
+          const [i, idx, name] = split(2);
+          if (lights[i]) { lights[i].modes[idx] = name; renderModes(i); }
+          break;
+        }
+        case 'PRESET': {
+          const [i, j, h, s, v, power, mode, speed, fadeout, fx, name] = split(10);
+          if (!lights[i]) break;
+          lights[i].presets = lights[i].presets || [];
+          lights[i].presets[j] = { h, s, v, power, mode, speed, fadeout, fx, name };
+          break;
+        }
+        case 'ERR':
+          setStatus('Remote: ' + rest, 'err');
+          break;
+      }
+      if (kw === 'END' && rest.startsWith('PRESETS,')) renderPresets(Number(rest.split(',')[1]));
+    }
+
+    // ---------- connection ----------
+    async function connect() {
+      if (!('serial' in navigator)) {
+        setStatus('Web Serial is not supported here. Use Chrome or Edge on a computer.', 'err');
+        return;
+      }
+      try {
+        port = await navigator.serial.requestPort();
+        await port.open({ baudRate: 115200 });
+      } catch (e) {
+        setStatus(e.name === 'NotFoundError' ? '' : 'Could not open port: ' + e.message, 'err');
+        port = null;
+        return;
+      }
+      writer = port.writable.getWriter();
+      reader = port.readable.getReader();
+      readLoop();
+
+      $('connect').textContent = 'Disconnect';
+      setStatus('Waiting for remote…');
+
+      // The remote may reboot when the port opens; keep saying hello until it answers
+      const ok = await new Promise(resolve => {
+        helloResolve = () => resolve(true);
+        let tries = 0;
+        const t = setInterval(() => {
+          if (!helloResolve || !port) { clearInterval(t); if (!port) resolve(false); return; }
+          if (++tries > 20) { clearInterval(t); helloResolve = null; resolve(false); return; }
+          sendLine('HELLO');
+        }, 500);
+        sendLine('HELLO');
+      });
+      if (!port) return;
+      if (!ok) {
+        setStatus('No answer. Is the remote running the firmware with USB control?', 'err');
+        return;
+      }
+      setStatus('Connected', 'ok');
+      $('refresh').disabled = $('scan').disabled = false;
+      lights = [];
+      sendLine('LIST');
+    }
+
+    async function disconnect() {
+      try { await reader?.cancel(); } catch {}
+      // readLoop() ends and calls disconnected()
+    }
+
+    async function disconnected() {
+      try { reader?.releaseLock(); } catch {}
+      try { writer?.releaseLock(); } catch {}
+      try { await port?.close(); } catch {}
+      port = writer = reader = null;
+      helloResolve = null;
+      $('connect').textContent = 'Connect remote';
+      $('refresh').disabled = $('scan').disabled = true;
+      setStatus('Disconnected');
+    }
+
+    // ---------- rendering ----------
+    async function onList() {
+      lights = lights.filter(Boolean);
+      const box = $('lights');
+      box.innerHTML = '';
+      if (lights.length === 0) {
+        box.innerHTML = '<p class="empty" style="text-align:center;grid-column:1/-1">No lights found. Try “Scan for lights”.</p>';
+        return;
+      }
+      lights.forEach((L, i) => {
+        L.el = buildCard(i);
+        box.appendChild(L.el);
+        renderState(i);
+      });
+      // Fetch names one light at a time (each reply ends with END:...)
+      for (let i = 0; i < lights.length; i++) {
+        lights[i].modes = [];
+        await sendLine('MODES ' + i);
+      }
+    }
+
+    function buildCard(i) {
+      const L = lights[i];
+      const el = $('card-tpl').content.firstElementChild.cloneNode(true);
+      el.querySelector('.name').textContent = L.name || `Light ${i + 1}`;
+
+      const select = el.querySelector('select');
+      for (let m = 0; m <= L.maxMode; m++) select.add(new Option(`Mode ${m}`, m));
+
+      el.querySelectorAll('[data-k]').forEach(input => {
+        const k = input.dataset.k;
+        const ev = input.type === 'range' ? 'input' : 'change';
+        input.addEventListener(ev, () => {
+          if (!L.state) return;
+          L.state[k] = input.type === 'checkbox' ? (input.checked ? 1 : 0) : Number(input.value);
+          L.lastLocal = Date.now();
+          renderState(i, true);
+          queueSend(i);
+        });
+      });
+
+      el.querySelector('.presets-box').addEventListener('toggle', e => {
+        if (e.target.open && !L.presets) { L.presets = []; sendLine('PRESETS ' + i); }
+      });
+      return el;
+    }
+
+    function renderState(i, fromInput = false) {
+      const L = lights[i], st = L.state, el = L.el;
+      if (!st || !el) return;
+      el.querySelector('.swatch').style.background = hsvCss(st.h, st.s, st.v);
+      el.classList.toggle('off', !st.power);
+      if (fromInput) {
+        FIELDS.forEach(k => { const o = el.querySelector(`[data-v="${k}"]`); if (o) o.textContent = st[k]; });
+        return;
+      }
+      el.querySelectorAll('[data-k]').forEach(input => {
+        const k = input.dataset.k;
+        if (input.type === 'checkbox') input.checked = !!st[k];
+        else input.value = st[k];
+      });
+      FIELDS.forEach(k => { const o = el.querySelector(`[data-v="${k}"]`); if (o) o.textContent = st[k]; });
+    }
+
+    function renderModes(i) {
+      const L = lights[i];
+      if (!L.el) return;
+      const select = L.el.querySelector('select');
+      [...select.options].forEach(o => {
+        const name = L.modes[o.value];
+        if (name) o.textContent = `${o.value} · ${name}`;
+      });
+    }
+
+    function renderPresets(i) {
+      const L = lights[i];
+      if (!L || !L.el) return;
+      const box = L.el.querySelector('.presets');
+      box.innerHTML = '';
+      const list = (L.presets || []).filter(Boolean);
+      if (list.length === 0) { box.innerHTML = '<span class="empty">No presets</span>'; return; }
+      list.forEach((p, j) => {
+        const b = document.createElement('button');
+        b.className = 'preset';
+        b.innerHTML = '<i></i><span></span>';
+        b.querySelector('i').style.background = p.power ? hsvCss(p.h, p.s, p.v) : '#000';
+        b.querySelector('span').textContent = p.name;
+        b.title = p.name;
+        b.addEventListener('click', () => sendLine(`PRESET ${i},${j}`));
+        box.appendChild(b);
+      });
+    }
+
+    // ---------- sending (throttled per light) ----------
+    const sendTimers = {}, lastSent = {};
+    function queueSend(i) {
+      if (sendTimers[i]) return;
+      const wait = Math.max(0, SEND_INTERVAL - (Date.now() - (lastSent[i] || 0)));
+      sendTimers[i] = setTimeout(() => {
+        sendTimers[i] = null;
+        lastSent[i] = Date.now();
+        const st = lights[i].state;
+        sendLine(`SET ${i},` + FIELDS.map(k => st[k]).join(','));
+      }, wait);
+    }
+
+    // ---------- buttons ----------
+    $('connect').addEventListener('click', () => (port ? disconnect() : connect()));
+    $('refresh').addEventListener('click', () => { lights.forEach(L => L.lastLocal = 0); sendLine('REFRESH'); });
+    $('scan').addEventListener('click', () => { setStatus('Scanning…'); lights = []; sendLine('SCAN'); setTimeout(() => port && setStatus('Connected', 'ok'), 1500); });
+    navigator.serial?.addEventListener('disconnect', e => { if (e.target === port) disconnect(); });
+  </script>
+</body>
+</html>

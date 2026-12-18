@@ -55,11 +55,11 @@
 // DEVICE SELECTION — uncomment ONE:
 // ============================================================
 // #define DEVICE_NANOCIRCLE
-#define DEVICE_CIRCLE
+// #define DEVICE_CIRCLE
 // #define DEVICE_CIRCLE_180
 //#define DEVICE_LINE
-// #define DEVICE_LINE_NICO
-//#define DEVICE_PAINTING
+#define DEVICE_LINE_NICO
+// #define DEVICE_PAINTING
 // ============================================================
 
 // Uncomment to wipe EEPROM and boot with defaults (re-comment and reflash after!)
